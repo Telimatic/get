@@ -6,7 +6,8 @@
 # It loads the script's FUNCTIONS and its Telimatic* settings from the parsed file (nothing in the
 # script runs), then checks: the archive name and pin per processor; the provisioner rule; the
 # PEM it writes is ca/telimatic-internal-root-ca.crt; step's settings (no byte-order mark,
-# a second call changes nothing, another CA's file is left alone); a download that is not the
+# a second call changes nothing, another CA's file is left alone); the SSH host CA line in
+# known_hosts (added once, after the person's lines, and taken out again); a download that is not the
 # pinned archive installs nothing; with -WindowsZip, the real archive passes its pin and unpacks
 # step.exe. Then it runs the whole script: -Show exits 0 and changes nothing; on a non-Windows
 # OS any other mode stops with an error and no change; and neither `irm | iex` nor the
@@ -59,6 +60,9 @@ try {
     $refused = $false
     try { Test-TelimaticLoginInput 'sam@example.org' '' } catch { $refused = $true }
     Check $refused 'an email with no username is refused'
+    $refused = $false
+    try { Test-TelimaticLoginInput 'sam@example.org' '-oproxycommand' } catch { $refused = $true }
+    Check $refused 'a username that starts with - is refused'
 
     # --- the PEM step trusts is the role's certificate
     $rolePem = ([IO.File]::ReadAllText($roleCert)) -replace "`r`n", "`n"
@@ -88,6 +92,27 @@ try {
     $refused = $false
     try { [void](Get-TelimaticStepFiles 'relative/dir') } catch { $refused = $true }
     Check $refused "a 'step path' that is not absolute is refused"
+
+    # --- the SSH host CA line in known_hosts (part 4): added once after the person's own line (one
+    # with no final newline is not joined onto), a second call changes nothing, and the uninstall
+    # leaves the person's line. The expected line is read from ssh/known_hosts, not from the script.
+    $khLine = @([IO.File]::ReadAllLines((Join-Path $repo 'ssh/known_hosts')) | Where-Object { $_.StartsWith('@cert-authority ') })
+    Check ($khLine.Count -eq 1 -and $TelimaticHostCaLine -ceq $khLine[0]) 'the .ps1 host CA line is the one in ssh/known_hosts'
+    $kh = Join-Path (Join-Path $tmp 'kh-home') 'known_hosts'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $kh) | Out-Null
+    [IO.File]::WriteAllText($kh, 'old.example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwn')
+    $k1 = Install-TelimaticHostCa $kh
+    $want = "old.example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwn`n$TelimaticHostCaMark`n$($khLine[0])`n"
+    Check ($k1 -eq 'written' -and [IO.File]::ReadAllText($kh) -ceq $want) "known_hosts is the person's line, then our comment and the CA line ($k1)"
+    $k2 = Install-TelimaticHostCa $kh
+    Check ($k2 -eq 'done' -and [IO.File]::ReadAllText($kh) -ceq $want) "a second call changes nothing ($k2)"
+    Check ([IO.File]::ReadAllBytes($kh)[0] -eq [byte][char]'o') 'known_hosts has no byte-order mark'
+    Uninstall-TelimaticHostCa $kh
+    Check ([IO.File]::ReadAllText($kh) -ceq "old.example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwn`n") 'the uninstall leaves only the person''s line'
+    $kh2 = Join-Path (Join-Path $tmp 'kh-new') 'known_hosts'
+    [void](Install-TelimaticHostCa $kh2)
+    Uninstall-TelimaticHostCa $kh2
+    Check ((Test-Path -LiteralPath $kh2) -and [IO.File]::ReadAllText($kh2) -eq '') 'a known_hosts that held only our lines is left empty'
 
     # --- a download that is not the pinned archive installs nothing
     $bad = Join-Path $tmp 'step_windows_0.31.0_amd64.zip'

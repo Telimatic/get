@@ -59,7 +59,7 @@ jobs:
           openssl x509 -in ca/telimatic-internal-root-ca.crt -noout -subject -enddate
 
       # setup/telimatic-setup.{sh,ps1}: the team setup scripts (CA trust + the step CLI + step ssh
-      # login), copied from Telimatic/ansible bin/team-setup. They EMBED the certificate and pin its
+      # login), moved here from Telimatic/ansible bin/team-setup (this is now the only copy). They EMBED the certificate and pin its
       # fingerprint, so both copies must equal ca/telimatic-internal-root-ca.crt: a root rotation
       # that forgets them fails here.
       - name: shellcheck and bash -n setup/telimatic-setup.sh

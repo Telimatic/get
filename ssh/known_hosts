@@ -1,0 +1,7 @@
+# The Telimatic SSH host CA, for ~/.ssh/known_hosts (Windows: %USERPROFILE%\.ssh\known_hosts).
+# setup/telimatic-setup.sh and setup/telimatic-setup.ps1 add this line for you (part 4).
+# It is the CA's PUBLIC key: ssh uses it to check the host certificate every
+# *.telimatic.internal host presents. It cannot sign anything and opens no host.
+# Source: ssh_host_ca_public_key in the Telimatic ansible repository.
+# Fingerprint: SHA256:Vg7bjM2AUVjUzv1JsCfBC3s+nGR3/ZF+o8BdBxaMoUQ
+@cert-authority *.telimatic.internal ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBF8JNgZmEjwbuJu/MdTGhrttdvBPYBrquN4NX2dQzn5gU/AR1L3GkuXe6UCehDQaX99a3yBU5Q9B+HSzEsngIlw=

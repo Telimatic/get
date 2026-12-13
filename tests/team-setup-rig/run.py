@@ -56,6 +56,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 SH = os.path.join(REPO, "setup/telimatic-setup.sh")
 PS1 = os.path.join(REPO, "setup/telimatic-setup.ps1")
 ROLE_CERT = os.path.join(REPO, "ca/telimatic-internal-root-ca.crt")
+KNOWN_HOSTS_FILE = os.path.join(REPO, "ssh/known_hosts")
 CA_URL = "https://ssh-ca.telimatic.internal"
 
 # The pins, read off the release's checksums.txt by hand (2026-11-17), NOT from the script:
@@ -114,6 +115,18 @@ esac
 
 FAKE_SYSCTL = "#!/bin/sh\necho 0\n"
 
+# A fake ssh for --verify --host: records its arguments and answers as FAKE_SSH_MODE says, with
+# the words OpenSSH prints for each outcome (ssh exits 255 on both failures).
+FAKE_SSH = r"""#!/bin/sh
+printf '%s\n' "$@" > "$FAKE_LOG_DIR/ssh-argv"
+case "${FAKE_SSH_MODE:-ok}" in
+  ok)      exit 0 ;;
+  hostkey) echo "Host key verification failed." >&2; exit 255 ;;
+  denied)  echo "sam@host1.example.telimatic.internal: Permission denied (publickey)." >&2; exit 255 ;;
+  *)       echo "fake ssh: unexpected mode" >&2; exit 99 ;;
+esac
+"""
+
 FAKE_ID = r"""#!/bin/sh
 [ "$1" = "-u" ] && { echo "${FAKE_UID:-1000}"; exit 0; }
 exec /usr/bin/id "$@"
@@ -163,7 +176,7 @@ class Case:
         for d in (self.home, self.logs, self.bin, self.tmp):
             os.makedirs(d)
         fakes = {"ssh-add": FAKE_SSH_ADD, "sysctl": FAKE_SYSCTL, "id": FAKE_ID, "sudo": FAKE_SUDO,
-                 "security": FAKE_SECURITY}
+                 "security": FAKE_SECURITY, "ssh": FAKE_SSH}
         if step:
             fakes["step"] = FAKE_STEP
         if curl:
@@ -502,7 +515,7 @@ def case_under_sudo_skips_step(root):
     return [
         (r.returncode == 0 and "skipped under sudo" in r.stdout, "under sudo the plan says the step parts are skipped\n" + out_of(r)),
         (c.kc("trusted"), "the CA part still runs (as root, with no sudo)"),
-        (not any(f.startswith(".step") or f.startswith(".local") for f in c.files()) and c.login_argv() is None,
+        (not any(f.startswith((".step", ".local", ".ssh")) for f in c.files()) and c.login_argv() is None,
          f"no step file is written and no sign-in is tried: {c.files()}"),
     ]
 
@@ -553,6 +566,155 @@ def case_cut_download_runs_nothing(root):
     return checks
 
 
+def host_ca_line():
+    # The published line (ssh/known_hosts), read independently of the scripts.
+    with open(KNOWN_HOSTS_FILE) as f:
+        lines = [l for l in f.read().splitlines() if l.startswith("@cert-authority ")]
+    assert len(lines) == 1, f"ssh/known_hosts holds {len(lines)} @cert-authority lines"
+    return lines[0]
+
+
+HOST_CA_MARK = "# added by telimatic-setup: the Telimatic SSH host CA (get.telimatic.com/setup)"
+
+
+def case_host_ca_written_once(root):
+    """Part 4: the @cert-authority line goes into ~/.ssh/known_hosts once, under its comment line,
+    after the person's own lines (one with no final newline is not joined onto), and a second run
+    leaves the file as it is."""
+    c = Case(root)
+    os.makedirs(os.path.join(c.home, ".ssh"))
+    with open(os.path.join(c.home, ".ssh/known_hosts"), "w") as f:
+        f.write("old.example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwn")   # no final newline
+    r1 = c.run("--step", "--no-login")
+    after1 = c.read(".ssh/known_hosts")
+    r2 = c.run("--step", "--no-login")
+    expected = ("old.example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwn\n" + HOST_CA_MARK + "\n" + host_ca_line() + "\n").encode()
+    return [
+        (r1.returncode == 0 and r2.returncode == 0, "two --step runs exit 0\n" + out_of(r1) + out_of(r2)),
+        (after1 == expected, f"known_hosts is the person's line, then our comment and the CA line:\n{after1!r}"),
+        (c.read(".ssh/known_hosts") == expected, "a second run adds nothing"),
+        ("SSH host CA: already in" in r2.stdout, "the second run says the line is already there\n" + r2.stdout),
+    ]
+
+
+def case_host_ca_new_ssh_dir(root):
+    c = Case(root)
+    r = c.run("--step", "--no-login")
+    mode = os.stat(os.path.join(c.home, ".ssh")).st_mode & 0o777 if os.path.isdir(os.path.join(c.home, ".ssh")) else None
+    return [
+        (r.returncode == 0 and c.read(".ssh/known_hosts") == (HOST_CA_MARK + "\n" + host_ca_line() + "\n").encode(),
+         "with no ~/.ssh, it is made and known_hosts holds our two lines\n" + out_of(r)),
+        (mode == 0o700, f"a new ~/.ssh is mode 0700 ({oct(mode) if mode is not None else None})"),
+    ]
+
+
+def case_uninstall_host_ca(root):
+    """--uninstall takes out exactly our two lines; the person's lines and the file's mode stay."""
+    c = Case(root, uname=("Darwin", "arm64"))
+    own = "a.example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA1\n@cert-authority *.example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB2\n"
+    os.makedirs(os.path.join(c.home, ".ssh"))
+    path = os.path.join(c.home, ".ssh/known_hosts")
+    with open(path, "w") as f:
+        f.write(own)
+    os.chmod(path, 0o600)
+    r1 = c.run("--step", "--no-login")
+    had = host_ca_line().encode() in c.read(".ssh/known_hosts")
+    r2 = c.run("--uninstall")
+    r3 = c.run("--uninstall")
+    return [
+        (r1.returncode == 0 and had, "--step added the line first\n" + out_of(r1)),
+        (r2.returncode == 0 and c.read(".ssh/known_hosts") == own.encode(),
+         f"--uninstall leaves the person's lines byte for byte:\n{c.read('.ssh/known_hosts')!r}\n" + out_of(r2)),
+        (os.stat(path).st_mode & 0o777 == 0o600, "the file keeps its mode 0600"),
+        (r3.returncode == 0 and "nothing to remove" in r3.stdout, "a second --uninstall says there is nothing to remove\n" + out_of(r3)),
+    ]
+
+
+def full_install(c):
+    """macOS fakes: CA trusted (fake security, sudo allowed), step settings, host CA, and a
+    certificate in the fake agent. Returns the run."""
+    return c.run("--yes", "--email", "sam@example.org", "--user", "sam")
+
+
+def case_verify_all_in_place(root):
+    c = Case(root, uname=("Darwin", "arm64"), allow_sudo=True)
+    r1 = full_install(c)
+    before = (c.files(), c.read(".ssh/known_hosts"))
+    r2 = c.run("--verify")
+    return [
+        (r1.returncode == 0, "the full install exits 0\n" + out_of(r1)),
+        (r2.returncode == 0 and "every part is in place" in r2.stdout, "--verify after a full install exits 0\n" + out_of(r2)),
+        ((c.files(), c.read(".ssh/known_hosts")) == before, "--verify changes nothing"),
+        (c.log("ssh-argv") == [], "--verify with no --host logs in nowhere"),
+    ]
+
+
+def case_verify_names_what_is_missing(root):
+    c = Case(root)
+    r = c.run("--verify")
+    return [
+        (r.returncode == 1, "--verify on a machine with nothing set up exits 1\n" + out_of(r)),
+        ("3. step settings : MISSING" in r.stdout and "4. SSH host CA   : MISSING" in r.stdout
+         and "5. sign-in       : NO certificate" in r.stdout, "it names each missing part\n" + r.stdout),
+        (c.files() == [], f"--verify writes nothing in HOME (found {c.files()})"),
+    ]
+
+
+def case_verify_ca_not_answering(root):
+    c = Case(root, uname=("Darwin", "arm64"), allow_sudo=True)
+    full_install(c)
+    r = c.run("--verify", FAKE_CA_HEALTH_RC="1")
+    return [(r.returncode == 1 and "does NOT answer" in r.stdout and "WARP" in r.stdout,
+             "--verify with the CA not answering exits 1 and names WARP\n" + out_of(r))]
+
+
+def case_verify_host(root):
+    """--verify --host logs in once, in batch mode with strict host-key checking, as --user, to the
+    host's telimatic.internal name; each ssh outcome gets its own exit code and words."""
+    c = Case(root, uname=("Darwin", "arm64"), allow_sudo=True)
+    full_install(c)
+    ok = c.run("--verify", "--user", "sam", "--host", "host1.example")
+    argv = c.log("ssh-argv")
+    hostkey = c.run("--verify", "--user", "sam", "--host", "host1.example", FAKE_SSH_MODE="hostkey")
+    denied = c.run("--verify", "--user", "sam", "--host", "host1.example.telimatic.internal", FAKE_SSH_MODE="denied")
+    return [
+        (ok.returncode == 0 and "6. login         : ok" in ok.stdout, "a login that works: exit 0\n" + out_of(ok)),
+        (argv[-2:] == ["sam@host1.example.telimatic.internal", "true"]
+         and "BatchMode=yes" in argv and "StrictHostKeyChecking=yes" in argv,
+         f"ssh runs in batch mode, strict host-key checking, as sam at the telimatic.internal name: {argv}"),
+        (hostkey.returncode == 1 and "did not accept the host key" in hostkey.stdout,
+         "a host key ssh refuses: exit 1, and it names the host key\n" + out_of(hostkey)),
+        (denied.returncode == 1 and "the host key is fine" in denied.stdout and "refused the login" in denied.stdout,
+         "a refused login: exit 1, host key fine, login refused\n" + out_of(denied)),
+        (c.log("ssh-argv")[-2] == "sam@host1.example.telimatic.internal", "a full name is not given the suffix twice"),
+    ]
+
+
+def case_verify_settings_without_step(root):
+    """Step's settings are there but no step program: --verify names part 2 and does not blame WARP."""
+    c = Case(root)
+    c.run("--step", "--no-login")
+    os.remove(os.path.join(c.bin, "step"))
+    r = c.run("--verify")
+    return [(r.returncode == 1 and "2. step          : MISSING" in r.stdout and "WARP" not in r.stdout
+             and "the CA was not asked" in r.stdout,
+             "with no step program, --verify names part 2 and does not ask the CA\n" + out_of(r))]
+
+
+def case_host_needs_verify_and_a_host_name(root):
+    checks = []
+    for args, why in [(["--step", "--host", "host1.example"], "--host without --verify"),
+                      (["--verify", "--host", "host1;id"], "a --host value that is not a host name"),
+                      (["--verify", "--host", "-oProxyCommand=id"], "a --host value that starts with -"),
+                      (["--verify", "--user", "Sam", "--host", "host1"], "a --user value with upper case"),
+                      (["--verify", "--user", "-oproxycommand", "--host", "host1"], "a --user value that starts with -")]:
+        c = Case(os.path.join(root, str(len(checks))))
+        r = c.run(*args)
+        checks.append((r.returncode != 0 and c.files() == [] and c.log("ssh-argv") == [],
+                       f"{why} is refused before anything runs\n" + out_of(r)))
+    return checks
+
+
 def case_static_pins_agree(root):
     sh = open(SH).read()
     ps1_bytes = open(PS1, "rb").read()
@@ -562,6 +724,8 @@ def case_static_pins_agree(root):
     sh_pem = re.search(r"<<'PEM' \|\| true\n(.*?)\nPEM\n", sh, re.S)
     ps1_b64 = re.search(r"\$TelimaticCertBase64 = @'\n(.*?)\n'@", ps1, re.S)
     sh_ver = re.search(r'^STEP_VERSION="([^"]+)"', sh, re.M)
+    sh_ca = re.search(r"^HOST_CA_KEY='([^']+)'$", sh, re.M)
+    ps1_ca = re.search(r"^\$TelimaticHostCaKey = '([^']+)'$", ps1, re.M)
     ps1_ver = re.search(r"^\$TelimaticStepVersion = '([^']+)'", ps1, re.M)
     sh_fp = re.search(r'^EXPECTED_FP="([^"]+)"', sh, re.M)
     ps1_fp = re.search(r"^\$TelimaticExpectedFingerprint = '([^']+)'", ps1, re.M)
@@ -578,6 +742,12 @@ def case_static_pins_agree(root):
         (not [l for l in ps1.splitlines() if not l.lstrip().startswith("#") and re.search(r"(^|[;{}(]|\belse)\s*exit\b", l.strip(), re.I)],
          "the .ps1 never calls exit (inside irm | iex it closes the window)"),
         (subprocess.run(["bash", "-n", SH]).returncode == 0, "bash -n parses the .sh"),
+        (sh_ca is not None and f"@cert-authority *.telimatic.internal {sh_ca.group(1)}" == host_ca_line(),
+         "the .sh's SSH host CA line is the one in ssh/known_hosts"),
+        (ps1_ca is not None and f"@cert-authority *.telimatic.internal {ps1_ca.group(1)}" == host_ca_line(),
+         "the .ps1's SSH host CA line is the one in ssh/known_hosts"),
+        (f'HOST_CA_MARK="{HOST_CA_MARK}"' in sh and f"$TelimaticHostCaMark = '{HOST_CA_MARK}'" in ps1,
+         "both scripts write the same comment line above it"),
     ]
 
 
@@ -615,7 +785,10 @@ CASES = [case_show_writes_nothing, case_show_names_the_pinned_archive, case_step
          case_path_line_goes_in_once, case_bad_input_refused, case_email_is_trimmed, case_macos_trust_refused,
          case_macos_trust_ok, case_macos_present_untrusted, case_macos_uninstall_removes_trust,
          case_under_sudo_skips_step, case_uninstall_step_settings, case_own_step_at_other_version_is_replaced,
-         case_cut_download_runs_nothing, case_static_pins_agree, case_pwsh]
+         case_cut_download_runs_nothing, case_host_ca_written_once, case_host_ca_new_ssh_dir,
+         case_uninstall_host_ca, case_verify_all_in_place, case_verify_names_what_is_missing,
+         case_verify_ca_not_answering, case_verify_settings_without_step, case_verify_host, case_host_needs_verify_and_a_host_name,
+         case_static_pins_agree, case_pwsh]
 
 
 def main():

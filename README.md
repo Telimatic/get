@@ -20,6 +20,7 @@ anything that is not meant to be world-readable and permanently cacheable.
 | `ca/install.ps1` | Trusts the CA on Windows. |
 | `setup/telimatic-setup.sh` | Team setup for macOS and Linux: the CA trust, the `step` CLI with no Homebrew, `step` settings, and `step ssh login`. |
 | `setup/telimatic-setup.ps1` | The same for Windows. |
+| `ssh/known_hosts` | The one `@cert-authority` line for our SSH host CA (a **public** key). The setup scripts add it for you. |
 | `index.html` | The page at [get.telimatic.com](https://get.telimatic.com). |
 
 ## Trust the Telimatic internal root CA
@@ -51,20 +52,36 @@ View Certificates → Authorities → Import**. Chrome, Edge and Safari read the
 nothing extra — except **Chrome on Linux**, which reads NSS (`~/.pki/nssdb`); `install.sh` handles
 that too when `certutil` is installed.
 
-## Team setup: CA trust, the step CLI and an SSH certificate
+## Team setup: CA trust, the step CLI, SSH host trust and an SSH certificate
 
-`setup/` holds the one-command laptop setup from the `Telimatic/ansible` repository
-(`bin/team-setup`, ansible#1699). It does four things and prints them before it changes
-anything: it trusts the CA (as above), installs one pinned `step` release checked by SHA-256 (the
-version is `STEP_VERSION` in the `.sh` and `$TelimaticStepVersion` in the `.ps1`), points `step`
-at `https://ssh-ca.telimatic.internal`, and runs `step ssh login`. The sign-in needs a row in the
-ansible `users` list; a person with no row runs the CA part only.
+`setup/` holds the one-command laptop setup for logging in to our servers. A teammate needs
+WARP and this site, **not** a clone of the `Telimatic/ansible` repository. It does five things
+and prints them before it changes anything:
+
+1. It trusts the CA (as above). This is the only part that needs sudo.
+2. It installs one pinned `step` release, checked by SHA-256 (the version is `STEP_VERSION` in
+   the `.sh` and `$TelimaticStepVersion` in the `.ps1`).
+3. It points `step` at `https://ssh-ca.telimatic.internal`.
+4. It adds our SSH host CA line (`ssh/known_hosts`) to `~/.ssh/known_hosts`
+   (`%USERPROFILE%\.ssh\known_hosts` on Windows). Then ssh checks each `*.telimatic.internal`
+   host by its host certificate: a first login to a host our CA signed asks no "authenticity of
+   host" question. ssh does not refuse a host that this CA did not sign for: it asks that
+   question (only `StrictHostKeyChecking yes` makes it refuse). So if ssh ever asks it for a
+   `*.telimatic.internal` name, answer no and report it.
+5. It runs `step ssh login`. The sign-in needs a row in the ansible `users` list; a person with
+   no row runs the CA part only.
 
 ```sh
 curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash                  # everything
 curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --show     # look, change nothing
 curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --ca-only  # CA trust only
+curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --user <username> --host <host>  # check
 ```
+
+`--verify` changes nothing. It checks each of the five parts, asks the CA whether it answers
+(WARP), and with `--host` logs in to `<host>.telimatic.internal` once with `ssh -o BatchMode=yes
+-o StrictHostKeyChecking=yes`. It exits 0 only when every part is in place, and says which part
+failed (a host key ssh refused, or a login the host refused). The `.ps1` has no `-Verify`.
 
 ```powershell
 irm https://get.telimatic.com/setup/telimatic-setup.ps1 | iex
@@ -75,9 +92,9 @@ irm https://get.telimatic.com/setup/telimatic-setup.ps1 | iex
 - Unlike `ca/install.*`, these scripts **embed** the certificate (they do not download it) and
   pin its fingerprint. CI checks that both the embedded certificate and the pin equal
   `ca/telimatic-internal-root-ca.crt`.
-- The copies here differ from the ansible source only in the usage lines, where `<url>` is now
-  `https://get.telimatic.com/setup`. Until one copy is chosen as the source, a change to the
-  scripts goes to both repositories in the same way.
+- **This repository is the only copy.** The scripts started in `Telimatic/ansible`
+  (`bin/team-setup`, ansible#1699) and moved here; the ansible copy is removed, and its runbooks
+  link here. Change the scripts here only.
 - **Tests:** `tests/team-setup-rig/run.py` (moved from ansible; CI runs it) runs the `.sh` on a
   temporary HOME with fake `step`, `curl`, `sudo`, `ssh-add`, `uname` and macOS `security`, checks
   the static pins (one step version in both scripts, the `.ps1` ASCII only and with no `exit`), and
@@ -87,6 +104,22 @@ irm https://get.telimatic.com/setup/telimatic-setup.ps1 | iex
   user PATH and the `ssh-agent` service, Windows PowerShell 5.1, the macOS build running on a real
   Mac, and a real `step ssh login`. **Not yet run on a real Mac or on Windows.** `--show` / `-Show`
   is safe anywhere.
+
+### The SSH host CA key, and why it is public
+
+`ssh/known_hosts` and both setup scripts carry one line:
+`@cert-authority *.telimatic.internal <the host CA's public key>`
+(fingerprint `SHA256:Vg7bjM2AUVjUzv1JsCfBC3s+nGR3/ZF+o8BdBxaMoUQ`).
+
+- **It is a public key.** ssh uses it only to check the host certificate a server presents. It
+  cannot sign a certificate and it opens no server. Its private half stays in step-ca on our CA
+  host.
+- **What a reader learns:** that our private host names end in `telimatic.internal`. These names
+  answer only over WARP. The line names no host, no address and no user.
+- **Where it comes from:** `ssh_host_ca_public_key` in `inventory/group_vars/all/vars.yml` of the
+  `Telimatic/ansible` repository, copied with a tool. `tests/team-setup-rig` fails when either
+  script differs from `ssh/known_hosts`. If the host CA changes (ADR-0038 in the ansible
+  repository, "host-certificates"), change this file and both scripts in one commit.
 
 ## The certificate, and where it comes from
 
@@ -169,6 +202,8 @@ domain-joined PC — is putting the certificate back.
 | **Windows certificate-store uninstall** (`-Uninstall`) | **NO — not exercised on a real Windows machine.** |
 | `install.ps1`'s download/decode/pin-check path on real Windows | yes — the 2026-10-15 install above ran it end to end. PowerShell 7 on another OS is not exercised. |
 | `setup/telimatic-setup.sh` and `.ps1` on a real Mac or a real Windows PC | **NO.** Only the rig in `tests/team-setup-rig` (fakes) and `pwsh` 7.4 on Linux. |
+| `setup/telimatic-setup.sh` end to end on Linux, against a real host | yes, 2026-12-13: a clean `ubuntu:24.04` container with no ansible checkout, a normal user with sudo, WARP. The script on stdin (the `curl \| bash` shape) installed the CA (`curl https://ssh-ca.telimatic.internal` went from a TLS error to 200), the real step 0.31.0 (pin matched), its settings (`step ca health`: ok) and the host CA line. ssh (batch mode, strict host-key checking) to one production host went from "Host key verification failed" to "Permission denied (publickey)" (host key accepted; no certificate offered). Controls: a wrong CA key in the same line, and the line removed by `--uninstall`, both gave "Host key verification failed" again. `--verify --host` named the missing sign-in and the refused login, exit 1. |
+| A real `step ssh login` (Google) and a login with that certificate | **NO.** It needs a person and a browser. |
 
 ## Hosting
 

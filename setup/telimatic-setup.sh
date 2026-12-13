@@ -5,7 +5,7 @@
 #   just look:    curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --show
 #   remove:       curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --uninstall
 #
-# It does four things, in this order, and prints them all before it changes anything:
+# It does five things, in this order, and prints them all before it changes anything:
 #   1. CA TRUST. The Telimatic internal root CA goes into the System keychain (Linux: the system
 #      anchors, plus Chrome's own NSS store), so *.telimatic.internal sites open without a warning.
 #      This is the only part that needs sudo.
@@ -19,16 +19,21 @@
 #      needs no --ca-url or --root. `step ca bootstrap` cannot do it: it saves step-ca's OWN root,
 #      but that name is served by nginx with a certificate of THIS CA (ADR-0038
 #      ca-on-runner-host), so every later step command would refuse the connection.
-#   4. SIGN-IN. It asks for your Telimatic Google email and your username (the `username` of your
+#   4. SSH HOST TRUST. One `@cert-authority` line in ~/.ssh/known_hosts: ssh then checks every
+#      *.telimatic.internal host by its host certificate, so a first login to a host our CA signed
+#      asks no "authenticity of host" question. If ssh EVER asks that question for a
+#      *.telimatic.internal name, answer no and report it. No sudo.
+#   5. SIGN-IN. It asks for your Telimatic Google email and your username (the `username` of your
 #      row in the ansible `users` list; it is NOT always the part of your email before the @), and
 #      runs `step ssh login`. A browser opens for the Google sign-in. A username that starts with
 #      `ext-` (an outside person) signs in through the `google-outside` provisioner; any other
-#      through `google` (docs/runbooks/ssh-certificates.md, "Get step on your laptop (staff, Mac or Windows)").
+#      through `google` (ansible docs/runbooks/ssh-certificates.md, "Get step on your laptop (staff, Mac or Windows)").
 #
-# Options: --show (print the plan, change nothing), --ca-only (part 1 only), --step (parts 2-4,
-# no sudo), --uninstall, --no-login, --email <you@telimatic.com>, --user <username>, --yes (no
-# "press Enter" pause). Run it again at any time: a part that is already done says so and
-# changes nothing.
+# Options: --show (print the plan, change nothing), --verify (check each part, change nothing;
+# exit 0 only when all are in place; with --host <name> it also logs in to that host),
+# --ca-only (part 1 only), --step (parts 2-5, no sudo), --uninstall, --no-login,
+# --email <you@telimatic.com>, --user <username>, --yes (no "press Enter" pause). Run it again
+# at any time: a part that is already done says so and changes nothing.
 #
 # WHAT YOU ARE TRUSTING, IN ONE PARAGRAPH. The certificate below is PUBLIC: the CA's public half.
 # The private key that signs with it lives only in Oracle Cloud vaults and is not in this script,
@@ -116,22 +121,49 @@ STEP_RELEASE_URL="https://github.com/smallstep/cli/releases/download/v${STEP_VER
 # found again by this marker, so a second run adds nothing.
 PATH_MARK="# added by telimatic-setup: the step CLI"
 
+# ---------------------------------------------------------------------------
+# THE SSH HOST CA. Every Telimatic host presents an SSH host certificate, signed by
+# step-ca's host CA, that names the host's <name>.telimatic.internal record. With the
+# ONE line below in ~/.ssh/known_hosts, ssh checks each host by that certificate:
+# no "authenticity of host ... can't be established" question on a first login to a
+# host our CA signed. A host that shows a key this CA did not sign for the name you
+# dialled is NOT refused by default: ssh falls back to the plain key and asks the
+# usual question (with StrictHostKeyChecking=yes it refuses). So if ssh ever asks
+# that question for a *.telimatic.internal name, answer no and report it.
+#
+# This is the CA's PUBLIC key. It can check a host certificate; it cannot sign
+# anything, and it gives no access to any host. The pattern is the private names
+# only (*.telimatic.internal), which answer only over WARP. The version-controlled
+# source is ssh_host_ca_public_key in the Telimatic ansible repository
+# (inventory/group_vars/all/vars.yml); ssh/known_hosts beside this script holds the
+# same line, and tests/team-setup-rig checks that both scripts equal that file.
+# SHA-256 fingerprint of the key: SHA256:Vg7bjM2AUVjUzv1JsCfBC3s+nGR3/ZF+o8BdBxaMoUQ
+# ---------------------------------------------------------------------------
+HOST_CA_KEY='ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBF8JNgZmEjwbuJu/MdTGhrttdvBPYBrquN4NX2dQzn5gU/AR1L3GkuXe6UCehDQaX99a3yBU5Q9B+HSzEsngIlw='
+HOST_CA_LINE="@cert-authority *.telimatic.internal ${HOST_CA_KEY}"
+# The comment line written above it, so a person reading known_hosts knows where it came from.
+HOST_CA_MARK="# added by telimatic-setup: the Telimatic SSH host CA (get.telimatic.com/setup)"
+
 usage() {
     # Printed inline rather than read out of $0: with `curl | bash`, $0 is "bash".
     cat <<'USAGE'
-telimatic-setup.sh: trust the Telimatic internal CA, install and set up the step CLI,
-and sign in for an SSH certificate. Every part that is already done is left as it is.
+telimatic-setup.sh: trust the Telimatic internal CA, install and set up the step CLI, trust
+our SSH host CA, and sign in for an SSH certificate. Every part that is already done is left
+as it is.
 
   everything   curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash
   look only    curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --show
   CA only      curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --ca-only
   step only    curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --step       (no sudo)
   remove       curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --uninstall
+  check        curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --user <username> --host <host>
 
   --email <you@telimatic.com>  your Telimatic Google sign-in (else the script asks)
   --user <username>            your username on our hosts (else the script asks)
   --no-login                   do not sign in at the end
   --yes                        do not pause before the changes
+  --verify                     check each part and change nothing; exit 0 only when all are in place
+  --host <host>                with --verify: also log in to <host>.telimatic.internal as --user
 
 --show prints the certificate, then each change the script would make, and changes nothing.
 
@@ -164,10 +196,12 @@ parse_args() {
     ASSUME_YES=0
     EMAIL=""
     LOGIN_USER=""
+    VERIFY_HOST=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --uninstall|-u) ACTION="uninstall" ;;
             --show|-s)      ACTION="show" ;;
+            --verify)       ACTION="verify" ;;
             --ca-only)      ACTION="ca-only" ;;
             --step)         ACTION="step" ;;
             --no-login)     NO_LOGIN=1 ;;
@@ -176,6 +210,8 @@ parse_args() {
             --email=*)      EMAIL="${1#--email=}" ;;
             --user)         [ "$#" -ge 2 ] || die "--user needs a value"; LOGIN_USER="$2"; shift ;;
             --user=*)       LOGIN_USER="${1#--user=}" ;;
+            --host)         [ "$#" -ge 2 ] || die "--host needs a value"; VERIFY_HOST="$2"; shift ;;
+            --host=*)       VERIFY_HOST="${1#--host=}" ;;
             --help|-h)      usage; exit 0 ;;
             *)              die "unknown option: $1 (try --help)" ;;
         esac
@@ -232,7 +268,7 @@ macos_hash_present() {
     local found=""
     found="$(/usr/bin/security find-certificate -a -Z -c "${CERT_NAME}" \
         /Library/Keychains/System.keychain 2>/dev/null </dev/null)" || true
-    printf '%s\n' "${found}" | grep -qi "SHA-256 hash: ${ACTUAL_FP}"
+    grep -qi "SHA-256 hash: ${ACTUAL_FP}" <<<"${found}"
 }
 
 # TRUSTED, not only present. `security add-trusted-cert` adds the certificate to the keychain
@@ -482,7 +518,7 @@ step_install() {
 Nothing was installed. Run the script again later; if it still mismatches, tell whoever gave you the link."
     fi
     say "step: SHA-256 matches the pin (${sum})."
-    tar -xzf "${file}" -C "${TMPDIR_SELF}" "step_${STEP_VERSION}/bin/step" </dev/null \
+    tar -xzf "${file}" -C "${TMPDIR_SELF:?}" "step_${STEP_VERSION}/bin/step" </dev/null \
         || die "could not unpack step from ${asset}. Nothing was installed."
     # The unpacked file must run, and be the pinned version, BEFORE it goes in place: a file that
     # does not run must not be left on PATH.
@@ -613,7 +649,170 @@ step_unconfig() {
 }
 
 # ==========================================================================
-# Part 4: sign in. The principal rule is the CA's (services/ssh-ca/templates):
+# Part 4: SSH host trust: one @cert-authority line (HOST_CA_LINE, above) in the
+# person's own ~/.ssh/known_hosts, under a comment line that says where it came
+# from. No sudo. --uninstall takes out exactly those two lines.
+# ==========================================================================
+known_hosts_file() {
+    KNOWN_HOSTS="${HOME}/.ssh/known_hosts"
+}
+
+host_ca_present() {
+    [ -f "${KNOWN_HOSTS}" ] && grep -qxF -- "${HOST_CA_LINE}" "${KNOWN_HOSTS}"
+}
+
+# The key's fingerprint, to compare out of band (the comment above HOST_CA_KEY has it).
+# Empty when ssh-keygen is not installed.
+host_ca_fingerprint() {
+    command -v ssh-keygen >/dev/null 2>&1 || return 0
+    printf '%s\n' "${HOST_CA_KEY}" > "${TMPDIR_SELF:?}/host-ca.pub"
+    ssh-keygen -l -f "${TMPDIR_SELF:?}/host-ca.pub" </dev/null 2>/dev/null | awk '{print $2}'
+}
+
+host_ca_install() {
+    known_hosts_file
+    if host_ca_present; then
+        say "SSH host CA: already in ${KNOWN_HOSTS}, nothing to do."
+        return 0
+    fi
+    if [ ! -d "${HOME}/.ssh" ]; then
+        mkdir -m 0700 "${HOME}/.ssh"
+    fi
+    # A last line with no newline would have our comment line joined onto it.
+    if [ -s "${KNOWN_HOSTS}" ] && [ -n "$(tail -c 1 "${KNOWN_HOSTS}")" ]; then
+        printf '\n' >> "${KNOWN_HOSTS}"
+    fi
+    printf '%s\n%s\n' "${HOST_CA_MARK}" "${HOST_CA_LINE}" >> "${KNOWN_HOSTS}"
+    host_ca_present || die "the SSH host CA line is not in ${KNOWN_HOSTS} after it was written."
+    say "SSH host CA: added to ${KNOWN_HOSTS} (*.telimatic.internal)."
+}
+
+host_ca_uninstall() {
+    known_hosts_file
+    if [ ! -f "${KNOWN_HOSTS}" ] || ! grep -qxF -e "${HOST_CA_MARK}" -e "${HOST_CA_LINE}" "${KNOWN_HOSTS}"; then
+        say "SSH host CA: not in ${KNOWN_HOSTS}, nothing to remove."
+        return 0
+    fi
+    local kept="" rc=0
+    kept="$(mktemp "${TMPDIR_SELF:?}/known_hosts.XXXXXX")" || die "mktemp made no file in ${TMPDIR_SELF}."
+    [ -f "${kept}" ] || die "mktemp made no file in ${TMPDIR_SELF}."
+    grep -vxF -e "${HOST_CA_MARK}" -e "${HOST_CA_LINE}" "${KNOWN_HOSTS}" > "${kept}" || rc=$?
+    # grep exits 1 when no line is left (the file held only our two lines): that is fine.
+    [ "${rc}" -le 1 ] || die "could not read ${KNOWN_HOSTS} (grep exit ${rc}); nothing was changed."
+    # Written back with cat, not mv, so the file keeps its owner and mode. A copy stays beside
+    # it until the write is done, so an interrupt in that moment loses nothing.
+    cp -p "${KNOWN_HOSTS}" "${KNOWN_HOSTS}.telimatic-setup.bak"
+    cat "${kept}" > "${KNOWN_HOSTS}"
+    rm -f "${KNOWN_HOSTS}.telimatic-setup.bak"
+    if grep -qxF -e "${HOST_CA_MARK}" -e "${HOST_CA_LINE}" "${KNOWN_HOSTS}"; then
+        die "the SSH host CA line is still in ${KNOWN_HOSTS} after it was removed."
+    fi
+    say "SSH host CA: removed from ${KNOWN_HOSTS}."
+}
+
+# ==========================================================================
+# --verify: check each part and change nothing. Exit 0 only when every part is
+# in place. With --host, also log in to that host with ssh in batch mode (no
+# question, no password), with strict host-key checking: the login works only
+# when the host CA vouches for the host AND the CA signed you a certificate.
+# ==========================================================================
+verify_host() {
+    local name="${VERIFY_HOST}" target="" out="" rc=0
+    case "${name}" in *.telimatic.internal) ;; *) name="${name}.telimatic.internal" ;; esac
+    target="${name}"
+    [ -n "${LOGIN_USER}" ] && target="${LOGIN_USER}@${name}"
+    out="$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${target}" true </dev/null 2>&1)" || rc=$?
+    if [ "${rc}" -eq 0 ]; then
+        say "  6. login         : ok, ssh ${target} logged in, and the host CA vouched for the host."
+        return 0
+    fi
+    if grep -q 'Host key verification failed' <<<"${out}"; then
+        say "  6. login         : FAILED: ssh did not accept the host key of ${name}."
+        say "                     Check part 4, and that ~/.ssh/config sets no UserKnownHostsFile for it."
+    elif grep -q 'Permission denied' <<<"${out}"; then
+        say "  6. login         : FAILED: the host key is fine (the host CA vouched for it), but ${name}"
+        say "                     refused the login. Check the username (--user), part 5, and that your"
+        say "                     account may log in to this host."
+    else
+        say "  6. login         : FAILED (ssh exit ${rc}): $(printf '%s\n' "${out}" | tail -n 1)"
+        say "                     Is WARP on? Is the host name right?"
+    fi
+    return 1
+}
+
+verify() {
+    local bad=0 keys=""
+    if step_as_sudo; then
+        die "run --verify as yourself, not under sudo: it reads your own step settings, known_hosts and SSH agent."
+    fi
+    if [ -n "${LOGIN_USER}" ]; then
+        case "${LOGIN_USER}" in
+            -*|*[!a-z0-9_-]*) die "\"${LOGIN_USER}\" is not a username (lower-case letters, digits, - and _ only)." ;;
+        esac
+    fi
+    if [ -n "${VERIFY_HOST}" ]; then
+        case "${VERIFY_HOST}" in
+            -*|*[!A-Za-z0-9.-]*) die "\"${VERIFY_HOST}\" is not a host name." ;;
+        esac
+    fi
+    say "Checking this machine (nothing is changed):"
+    if ca_present; then
+        say "  1. CA trust      : ok."
+    else
+        say "  1. CA trust      : MISSING. Run the script with no options (it needs sudo for this part)."
+        bad=1
+    fi
+    find_step
+    step_files
+    if [ -n "${STEP}" ]; then
+        say "  2. step          : ok, ${STEP} ($(step_version_line "${STEP}"))."
+    else
+        say "  2. step          : MISSING. Run the script with --step."
+        bad=1
+    fi
+    if step_config_done; then
+        say "  3. step settings : ok, ${STEP_DEFAULTS} points at ${STEP_CA_URL}."
+        if [ -z "${STEP}" ]; then
+            say "                     (the CA was not asked: step is missing, part 2)"
+        elif "${STEP}" ca health >/dev/null 2>&1 </dev/null; then
+            say "                     ${STEP_CA_URL} answers."
+        else
+            say "                     ${STEP_CA_URL} does NOT answer: turn on WARP (Cloudflare One)."
+            bad=1
+        fi
+    else
+        say "  3. step settings : MISSING. Run the script with --step."
+        bad=1
+    fi
+    known_hosts_file
+    if host_ca_present; then
+        say "  4. SSH host CA   : ok, in ${KNOWN_HOSTS}."
+    else
+        say "  4. SSH host CA   : MISSING from ${KNOWN_HOSTS}. Run the script with --step."
+        bad=1
+    fi
+    keys="$(ssh-add -l </dev/null 2>/dev/null)" || true
+    if grep -q -- '-CERT)' <<<"${keys}"; then
+        say "  5. sign-in       : ok, the SSH agent holds a certificate."
+    else
+        say "  5. sign-in       : NO certificate in the SSH agent. It lasts 16 hours: sign in again with"
+        say "                     the script, or: step ssh login <you>@telimatic.com --provisioner google --principal <your username>"
+        bad=1
+    fi
+    if [ -n "${VERIFY_HOST}" ]; then
+        verify_host || bad=1
+    fi
+    say ""
+    if [ "${bad}" -eq 0 ]; then
+        say "--verify: every part is in place."
+        return 0
+    fi
+    say "--verify: some parts are missing or failed (above). Nothing was changed."
+    return 1
+}
+
+# ==========================================================================
+# Part 5: sign in. The principal rule is the CA's (services/ssh-ca/templates):
 # the principal is your username from the `users` list, never derived from
 # your email; an `ext-` username is an outside person and signs in through
 # `google-outside`.
@@ -657,7 +856,7 @@ login_check_input() {
     esac
     case "${LOGIN_USER}" in
         "") die "an email was given but no username: add --user <username>." ;;
-        *[!a-z0-9_-]*) die "\"${LOGIN_USER}\" is not a username (lower-case letters, digits, - and _ only)." ;;
+        -*|*[!a-z0-9_-]*) die "\"${LOGIN_USER}\" is not a username (lower-case letters, digits, - and _ only)." ;;
     esac
 }
 
@@ -709,7 +908,7 @@ login() {
     # Read it back: the agent must now hold a certificate.
     local keys=""
     keys="$(ssh-add -l </dev/null 2>/dev/null)" || true
-    if printf '%s\n' "${keys}" | grep -q -- '-CERT)'; then
+    if grep -q -- '-CERT)' <<<"${keys}"; then
         say "Sign-in: done. The SSH agent holds your certificate. Log in with:"
         say "  ssh ${LOGIN_USER}@<host>.telimatic.internal"
         say "  (If ~/.ssh/config sets IdentityAgent, add -o IdentityAgent=SSH_AUTH_SOCK.)"
@@ -737,7 +936,7 @@ plan() {
     fi
     [ "${ACTION}" = "ca-only" ] && { say ""; return 0; }
     if step_as_sudo; then
-        say "  2-4. step        : skipped under sudo. Run this script as yourself with --step for them."
+        say "  2-5. step, SSH   : skipped under sudo. Run this script as yourself with --step for them."
         say ""
         return 0
     fi
@@ -773,14 +972,21 @@ plan() {
     else
         say "  3. step settings : write ${STEP_DEFAULTS} (ca-url ${STEP_CA_URL}) and ${STEP_ROOT}."
     fi
-    if [ "${NO_LOGIN}" = 1 ]; then
-        say "  4. sign-in       : skipped (--no-login)."
-    elif [ -n "${EMAIL}" ]; then
-        say "  4. sign-in       : $(login_command)  (a browser opens)"
-    elif [ "${ACTION}" = "show" ]; then
-        say "  4. sign-in       : ask your email and username, then run step ssh login (a browser opens)."
+    known_hosts_file
+    if host_ca_present; then
+        say "  4. SSH host CA   : already in ${KNOWN_HOSTS}, no change."
     else
-        say "  4. sign-in       : skipped (no email given)."
+        say "  4. SSH host CA   : add one @cert-authority line for *.telimatic.internal to ${KNOWN_HOSTS}"
+        say "                     (key $(host_ca_fingerprint))."
+    fi
+    if [ "${NO_LOGIN}" = 1 ]; then
+        say "  5. sign-in       : skipped (--no-login)."
+    elif [ -n "${EMAIL}" ]; then
+        say "  5. sign-in       : $(login_command)  (a browser opens)"
+    elif [ "${ACTION}" = "show" ]; then
+        say "  5. sign-in       : ask your email and username, then run step ssh login (a browser opens)."
+    else
+        say "  5. sign-in       : skipped (no email given)."
     fi
     say ""
 }
@@ -794,6 +1000,9 @@ pause() {
 
 main() {
     parse_args "$@"
+    if [ -n "${VERIFY_HOST}" ] && [ "${ACTION}" != "verify" ]; then
+        die "--host works only with --verify."
+    fi
     OS="$(uname -s)"
     STEP_BIN_DIR="${HOME}/.local/bin"
     STEP_OTHER_CA=""
@@ -809,8 +1018,9 @@ main() {
     command -v openssl >/dev/null 2>&1 || die "openssl is not installed, so this script cannot verify the certificate before trusting it. Install openssl and re-run."
     ca_supported
 
-    TMPDIR_SELF="$(mktemp -d)"
-    trap 'rm -rf "${TMPDIR_SELF}"' EXIT
+    TMPDIR_SELF="$(mktemp -d)" || die "mktemp -d made no directory (TMPDIR=${TMPDIR-unset})."
+    [ -d "${TMPDIR_SELF}" ] || die "mktemp -d made no directory (TMPDIR=${TMPDIR-unset})."
+    trap 'rm -rf "${TMPDIR_SELF:?}"' EXIT
 
     check_cert
 
@@ -824,10 +1034,15 @@ main() {
         uninstall)
             ca_uninstall
             if step_as_sudo; then
-                say "NOTE: run under sudo, so step's settings were not removed. Run this script again as yourself with --uninstall."
+                say "NOTE: run under sudo, so step's settings and the SSH host CA line were not removed. Run this script again as yourself with --uninstall."
             else
                 step_unconfig
+                host_ca_uninstall
             fi
+            return 0
+            ;;
+        verify)
+            verify || exit 1
             return 0
             ;;
     esac
@@ -854,6 +1069,7 @@ main() {
             fi
             if [ "${STEP}" = "${STEP_BIN_DIR}/step" ]; then path_fix; fi
             step_config
+            host_ca_install
             login
         fi
     fi

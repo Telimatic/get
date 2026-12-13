@@ -141,10 +141,12 @@
     / <code>-Uninstall</code> to remove it later.
   </p>
 
-  <h2>Team setup (CA, step CLI, SSH certificate)</h2>
+  <h2>Team setup (CA, step CLI, SSH host trust, SSH certificate)</h2>
   <p>
-    One command that also installs the <code>step</code> CLI and signs you in for an SSH
-    certificate. It is new and not yet run on a real Mac or Windows PC; see the
+    One command to log in to our servers with your Telimatic Google account. It also installs
+    the <code>step</code> CLI, adds our SSH host CA to <code>~/.ssh/known_hosts</code>, and signs
+    you in for an SSH certificate (16 hours). Turn on WARP first. You do not need the ansible
+    repository. It is new and not yet run on a real Mac or Windows PC; see the
     <a href="https://github.com/Telimatic/get/blob/main/README.md">README</a>.
   </p>
   <p>macOS or Linux:</p>
@@ -156,6 +158,13 @@
     <code>curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --ca-only</code>
     or, in PowerShell,
     <code>&amp; ([scriptblock]::Create((irm https://get.telimatic.com/setup/telimatic-setup.ps1))) -CaOnly</code>.
+  </p>
+  <p>Check that each part is in place, and try one login (macOS or Linux; changes nothing):</p>
+  <pre><code>curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --user &lt;username&gt; --host &lt;host&gt;</code></pre>
+  <p>
+    The SSH host CA line, to add by hand if you do not run the script:
+    <a href="https://get.telimatic.com/ssh/known_hosts">ssh/known_hosts</a>
+    (key fingerprint <code>SHA256:Vg7bjM2AUVjUzv1JsCfBC3s+nGR3/ZF+o8BdBxaMoUQ</code>).
   </p>
 
   <h2>The certificate</h2>

@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
     Set up a teammate's Windows machine for Telimatic in one command: trust the Telimatic
-    internal root CA, install and set up the step CLI, and sign in for an SSH certificate.
+    internal root CA, install and set up the step CLI, trust our SSH host CA, and sign in for an
+    SSH certificate.
 
 .DESCRIPTION
     Everything:   irm https://get.telimatic.com/setup/telimatic-setup.ps1 | iex
@@ -12,7 +13,7 @@
     without saving the file first. If you have saved it:
     `powershell -ExecutionPolicy Bypass -File .\telimatic-setup.ps1 -Show`.)
 
-    It does four things, in this order, and prints them all before it changes anything:
+    It does five things, in this order, and prints them all before it changes anything:
       1. CA TRUST. The Telimatic internal root CA goes into CurrentUser\Root (LocalMachine\Root
          when run as Administrator), so *.telimatic.internal sites open in Chrome and Edge.
       2. STEP. The smallstep CLI. A `step` already on PATH (winget, scoop) is used as it is.
@@ -21,7 +22,11 @@
          %LOCALAPPDATA%\Programs\step\step.exe, which goes on your user PATH.
       3. STEP SETTINGS. step's defaults ($(step path)\config\defaults.json): the CA URL
          https://ssh-ca.telimatic.internal and this certificate as its root.
-      4. SIGN-IN. It asks your Telimatic Google email and your username (the `username` of your
+      4. SSH HOST TRUST. One `@cert-authority` line in %USERPROFILE%\.ssh\known_hosts: ssh then
+         checks every *.telimatic.internal host by its host certificate, so a first login to a
+         host our CA signed asks no "authenticity of host" question. If ssh EVER asks that
+         question for a *.telimatic.internal name, answer no and report it.
+      5. SIGN-IN. It asks your Telimatic Google email and your username (the `username` of your
          row in the ansible `users` list; NOT always the part of your email before the @) and
          runs `step ssh login`. A browser opens for the Google sign-in. An `ext-` username (an
          outside person) signs in through `google-outside`, any other through `google`.
@@ -31,7 +36,7 @@
          elevated window may run as another account, and then step, its settings and the
          certificate would go to that account); run only the printed command as Administrator.
 
-    Options: -Show (print the plan, change nothing), -CaOnly (part 1 only), -Step (parts 2-4),
+    Options: -Show (print the plan, change nothing), -CaOnly (part 1 only), -Step (parts 2-5),
     -Uninstall, -NoLogin, -Email <you@telimatic.com>, -User <username>, -Yes (no pause).
     Run it again at any time: a part that is already done says so and changes nothing.
 
@@ -112,6 +117,18 @@ $TelimaticStepSha256 = @{
     'arm64' = 'f5be7139b78db9d051274c029cc3aefa7d87c16d4867a430eddfebdc8689d922'
 }
 $TelimaticStepCaUrl = 'https://ssh-ca.telimatic.internal'
+
+# ---------------------------------------------------------------------------
+# THE SSH HOST CA: step-ca's host CA, which signs every Telimatic host's SSH host
+# certificate. Its PUBLIC key: it can check a host certificate, it cannot sign
+# anything and gives no access to any host. Why, and where it comes from: the
+# same block in telimatic-setup.sh. ssh/known_hosts in this repository holds the
+# same line; tests/team-setup-rig checks both scripts against it.
+# SHA-256 fingerprint: SHA256:Vg7bjM2AUVjUzv1JsCfBC3s+nGR3/ZF+o8BdBxaMoUQ
+# ---------------------------------------------------------------------------
+$TelimaticHostCaKey = 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBF8JNgZmEjwbuJu/MdTGhrttdvBPYBrquN4NX2dQzn5gU/AR1L3GkuXe6UCehDQaX99a3yBU5Q9B+HSzEsngIlw='
+$TelimaticHostCaLine = "@cert-authority *.telimatic.internal $TelimaticHostCaKey"
+$TelimaticHostCaMark = '# added by telimatic-setup: the Telimatic SSH host CA (get.telimatic.com/setup)'
 
 function Stop-TelimaticSetup([string]$Message) {
     Write-Host "ERROR: $Message" -ForegroundColor Red
@@ -480,7 +497,70 @@ function Remove-TelimaticStepConfig($Files) {
 }
 
 # ==========================================================================
-# Part 4: sign in. The principal is your username from the `users` list, never
+# Part 4: SSH host trust: one @cert-authority line in the person's own
+# known_hosts (%USERPROFILE%\.ssh\known_hosts, which Windows OpenSSH reads), under
+# a comment line that says where it came from. No Administrator. -Uninstall
+# takes out exactly those two lines.
+# ==========================================================================
+function Get-TelimaticKnownHostsPath {
+    $base = $env:USERPROFILE
+    if (-not $base) { $base = $HOME }
+    return (Join-Path (Join-Path $base '.ssh') 'known_hosts')
+}
+
+function Get-TelimaticKnownHostsLines([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    return @([IO.File]::ReadAllLines($Path))
+}
+
+function Test-TelimaticHostCaPresent([string]$Path) {
+    return (@(Get-TelimaticKnownHostsLines $Path) -ccontains $TelimaticHostCaLine)
+}
+
+# Returns 'done' or 'written'.
+function Install-TelimaticHostCa([string]$Path) {
+    if (Test-TelimaticHostCaPresent $Path) {
+        Write-Host "SSH host CA: already in $Path, nothing to do."
+        return 'done'
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+    # A last line with no newline would have our comment line joined onto it.
+    $prefix = ''
+    if ((Test-Path -LiteralPath $Path) -and (Get-Item -LiteralPath $Path).Length -gt 0) {
+        $bytes = [IO.File]::ReadAllBytes($Path)
+        if ($bytes[$bytes.Length - 1] -ne 10) { $prefix = "`n" }
+    }
+    # AppendAllText with no encoding writes UTF-8 with no byte-order mark; both lines are ASCII.
+    [IO.File]::AppendAllText($Path, $prefix + $TelimaticHostCaMark + "`n" + $TelimaticHostCaLine + "`n")
+    if (-not (Test-TelimaticHostCaPresent $Path)) {
+        Stop-TelimaticSetup "the SSH host CA line is not in $Path after it was written."
+    }
+    Write-Host "SSH host CA: added to $Path (*.telimatic.internal)."
+    return 'written'
+}
+
+function Uninstall-TelimaticHostCa([string]$Path) {
+    $lines = @(Get-TelimaticKnownHostsLines $Path)
+    $kept = @($lines | Where-Object { $_ -cne $TelimaticHostCaMark -and $_ -cne $TelimaticHostCaLine })
+    if ($kept.Count -eq $lines.Count) {
+        Write-Host "SSH host CA: not in $Path, nothing to remove."
+        return
+    }
+    $text = ''
+    if ($kept.Count -gt 0) { $text = ($kept -join "`n") + "`n" }
+    # A copy stays beside it until the write is done, so an interrupt in that moment loses nothing.
+    $backup = $Path + '.telimatic-setup.bak'
+    Copy-Item -LiteralPath $Path -Destination $backup -Force
+    [IO.File]::WriteAllText($Path, $text)
+    Remove-Item -LiteralPath $backup -Force
+    if (Test-TelimaticHostCaPresent $Path) {
+        Stop-TelimaticSetup "the SSH host CA line is still in $Path after it was removed."
+    }
+    Write-Host "SSH host CA: removed from $Path."
+}
+
+# ==========================================================================
+# Part 5: sign in. The principal is your username from the `users` list, never
 # derived from your email; an `ext-` username is an outside person and signs in
 # through `google-outside` (services/ssh-ca/templates in the ansible repository).
 # ==========================================================================
@@ -493,7 +573,7 @@ function Test-TelimaticLoginInput([string]$Mail, [string]$Username) {
     if (-not $Mail -and -not $Username) { return }
     if ($Mail -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { Stop-TelimaticSetup "'$Mail' is not an email address." }
     if (-not $Username) { Stop-TelimaticSetup 'an email was given but no username: add -User <username>.' }
-    if ($Username -cnotmatch '^[a-z0-9_-]+$') { Stop-TelimaticSetup "'$Username' is not a username (lower-case letters, digits, - and _ only)." }
+    if ($Username -cnotmatch '^[a-z0-9_][a-z0-9_-]*$') { Stop-TelimaticSetup "'$Username' is not a username (lower-case letters, digits, - and _ only)." }
 }
 
 function Get-TelimaticLoginCommand([string]$Mail, [string]$Username) {
@@ -604,10 +684,13 @@ function Write-TelimaticPlan($Cert, [string]$Mode, [string]$Location, [string]$S
     } else {
         Write-Host "  3. step settings : write `$(step path)\config\defaults.json (ca-url $TelimaticStepCaUrl) and the root beside it."
     }
-    if ($SkipLogin) { Write-Host '  4. sign-in       : skipped.' }
-    elseif ($Mail) { Write-Host "  4. sign-in       : $(Get-TelimaticLoginCommand $Mail $Username)  (a browser opens)" }
-    elseif ($Mode -eq 'show') { Write-Host '  4. sign-in       : ask your email and username, then run step ssh login (a browser opens).' }
-    else { Write-Host '  4. sign-in       : skipped (no email given).' }
+    $knownHosts = Get-TelimaticKnownHostsPath
+    if (Test-TelimaticHostCaPresent $knownHosts) { Write-Host "  4. SSH host CA   : already in $knownHosts, no change." }
+    else { Write-Host "  4. SSH host CA   : add one @cert-authority line for *.telimatic.internal to $knownHosts." }
+    if ($SkipLogin) { Write-Host '  5. sign-in       : skipped.' }
+    elseif ($Mail) { Write-Host "  5. sign-in       : $(Get-TelimaticLoginCommand $Mail $Username)  (a browser opens)" }
+    elseif ($Mode -eq 'show') { Write-Host '  5. sign-in       : ask your email and username, then run step ssh login (a browser opens).' }
+    else { Write-Host '  5. sign-in       : skipped (no email given).' }
     if ($onWindows -and -not $SkipLogin) {
         switch (Get-TelimaticAgentState) {
             'start'   { Write-Host "                     ssh-agent service: off; $(if (Test-TelimaticElevated) { 'turn it on (Automatic) and start it.' } else { 'only an Administrator can turn it on; the script prints the command.' })" }
@@ -664,6 +747,7 @@ function Invoke-TelimaticSetup {
                 Write-Host "NOTE: step itself stays at $exe. To remove it too, delete $(Get-TelimaticStepHome) and take it off your user PATH."
             }
         }
+        Uninstall-TelimaticHostCa (Get-TelimaticKnownHostsPath)
         return
     }
 
@@ -696,6 +780,7 @@ function Invoke-TelimaticSetup {
         if ($stepExe -eq (Join-Path (Get-TelimaticStepHome) 'step.exe')) { Set-TelimaticStepPath (Get-TelimaticStepHome) }
         $files = Get-TelimaticStepFiles ((& $stepExe path) | Select-Object -First 1)
         $config = Set-TelimaticStepConfig $files
+        [void](Install-TelimaticHostCa (Get-TelimaticKnownHostsPath))
         if (-not $skipLogin) {
             if (-not $Email) {
                 Write-Host 'Sign-in: skipped (no email given). Later, with WARP on:'
