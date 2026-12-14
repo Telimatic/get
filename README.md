@@ -21,6 +21,7 @@ anything that is not meant to be world-readable and permanently cacheable.
 | `setup/telimatic-setup.sh` | Team setup for macOS and Linux: the CA trust, the `step` CLI with no Homebrew, `step` settings, and `step ssh login`. |
 | `setup/telimatic-setup.ps1` | The same for Windows. |
 | `ssh/known_hosts` | The one `@cert-authority` line for our SSH host CA (a **public** key). The setup scripts add it for you. |
+| `.github/CODEOWNERS` | Who must approve a change: one owner for every file, because Pages serves every file. |
 | `index.html` | The page at [get.telimatic.com](https://get.telimatic.com). |
 
 ## Trust the Telimatic internal root CA
@@ -65,9 +66,18 @@ and prints them before it changes anything:
 4. It adds our SSH host CA line (`ssh/known_hosts`) to `~/.ssh/known_hosts`
    (`%USERPROFILE%\.ssh\known_hosts` on Windows). Then ssh checks each `*.telimatic.internal`
    host by its host certificate: a first login to a host our CA signed asks no "authenticity of
-   host" question. ssh does not refuse a host that this CA did not sign for: it asks that
-   question (only `StrictHostKeyChecking yes` makes it refuse). So if ssh ever asks it for a
-   `*.telimatic.internal` name, answer no and report it.
+   host" question. It also puts a short block at the **top** of `~/.ssh/config`
+   (`%USERPROFILE%\.ssh\config`) that sets `StrictHostKeyChecking yes` for
+   `*.telimatic.internal` only. Then ssh **refuses** a host whose key our CA did not sign
+   ("Host key verification failed"); by default it would ask the question instead. The block is
+   at the top because ssh uses the first value it reads, so a `Host *` line further down cannot
+   turn it off. Its last line, `Host *`, gives the rest of the file back to every host. The plan
+   prints the block before the script writes it; `--uninstall` removes exactly the block.
+   ssh matches the block against the name you **type**. An alias of your own (`Host b1` with
+   `HostName b1.<...>.telimatic.internal`) is not covered: add `StrictHostKeyChecking yes` to that
+   alias block (`--verify` names each such alias). If ssh still asks the "authenticity of host"
+   question for one of our hosts, answer no and report it. A `~/.ssh/config` the script may not
+   write (a read-only link) is left as it is, and the script prints the lines to add by hand.
 5. It runs `step ssh login`. The sign-in needs a row in the ansible `users` list; a person with
    no row runs the CA part only.
 
@@ -78,7 +88,9 @@ curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --ca-
 curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --user <username> --host <host>  # check
 ```
 
-`--verify` changes nothing. It checks each of the five parts, asks the CA whether it answers
+`--verify` changes nothing. It checks each of the five parts (part 4 also asks `ssh -G` which
+`StrictHostKeyChecking` ssh will really use for a `*.telimatic.internal` name, system files
+included), asks the CA whether it answers
 (WARP), and with `--host` logs in to `<host>.telimatic.internal` once with `ssh -o BatchMode=yes
 -o StrictHostKeyChecking=yes`. It exits 0 only when every part is in place, and says which part
 failed (a host key ssh refused, or a login the host refused). The `.ps1` has no `-Verify`.
@@ -96,12 +108,13 @@ irm https://get.telimatic.com/setup/telimatic-setup.ps1 | iex
   (`bin/team-setup`, ansible#1699) and moved here; the ansible copy is removed, and its runbooks
   link here. Change the scripts here only.
 - **Tests:** `tests/team-setup-rig/run.py` (moved from ansible; CI runs it) runs the `.sh` on a
-  temporary HOME with fake `step`, `curl`, `sudo`, `ssh-add`, `uname` and macOS `security`, checks
+  temporary HOME with fake `step`, `curl`, `sudo`, `ssh-add`, `uname` and macOS `security` (and the
+  real `ssh -G` on the temporary `~/.ssh/config`, to prove the block wins over the lines below it), checks
   the static pins (one step version in both scripts, the `.ps1` ASCII only and with no `exit`), and
   runs `tests/team-setup-rig/pwsh-rig.ps1` on the `.ps1` when `pwsh` is on PATH. `--network` also
   downloads the real pinned archives (by hand).
 - **Not covered by any test:** the macOS keychain and the Windows certificate stores, the Windows
-  user PATH and the `ssh-agent` service, Windows PowerShell 5.1, the macOS build running on a real
+  user PATH and the `ssh-agent` service, Windows OpenSSH reading the `~/.ssh/config` block, Windows PowerShell 5.1, the macOS build running on a real
   Mac, and a real `step ssh login`. **Not yet run on a real Mac or on Windows.** `--show` / `-Show`
   is safe anywhere.
 
@@ -203,6 +216,7 @@ domain-joined PC — is putting the certificate back.
 | `install.ps1`'s download/decode/pin-check path on real Windows | yes — the 2026-10-15 install above ran it end to end. PowerShell 7 on another OS is not exercised. |
 | `setup/telimatic-setup.sh` and `.ps1` on a real Mac or a real Windows PC | **NO.** Only the rig in `tests/team-setup-rig` (fakes) and `pwsh` 7.4 on Linux. |
 | `setup/telimatic-setup.sh` end to end on Linux, against a real host | yes, 2026-12-13: a clean `ubuntu:24.04` container with no ansible checkout, a normal user with sudo, WARP. The script on stdin (the `curl \| bash` shape) installed the CA (`curl https://ssh-ca.telimatic.internal` went from a TLS error to 200), the real step 0.31.0 (pin matched), its settings (`step ca health`: ok) and the host CA line. ssh (batch mode, strict host-key checking) to one production host went from "Host key verification failed" to "Permission denied (publickey)" (host key accepted; no certificate offered). Controls: a wrong CA key in the same line, and the line removed by `--uninstall`, both gave "Host key verification failed" again. `--verify --host` named the missing sign-in and the refused login, exit 1. |
+| The `~/.ssh/config` block (StrictHostKeyChecking yes) on Linux, against a real host | yes, 2026-12-14, same clean-container shape, ssh with a real terminal (no batch mode). Installed: "Permission denied (publickey)" (host key accepted, no question). A wrong CA key with the block: "Host key verification failed", no question. Control, the same wrong key without the block: ssh asked "Are you sure you want to continue connecting". `ssh -G` (the container's system file included) said `true` for a `*.telimatic.internal` name and `ask` for another name; after `--uninstall`, `ask` again. |
 | A real `step ssh login` (Google) and a login with that certificate | **NO.** It needs a person and a browser. |
 
 ## Hosting

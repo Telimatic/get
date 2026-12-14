@@ -21,8 +21,13 @@
 #      ca-on-runner-host), so every later step command would refuse the connection.
 #   4. SSH HOST TRUST. One `@cert-authority` line in ~/.ssh/known_hosts: ssh then checks every
 #      *.telimatic.internal host by its host certificate, so a first login to a host our CA signed
-#      asks no "authenticity of host" question. If ssh EVER asks that question for a
-#      *.telimatic.internal name, answer no and report it. No sudo.
+#      asks no "authenticity of host" question. And a short block at the top of ~/.ssh/config
+#      sets StrictHostKeyChecking yes for *.telimatic.internal, so ssh REFUSES a host whose key
+#      our CA did not sign ("Host key verification failed") instead of asking. ssh matches that
+#      block against the name you TYPE: an alias of your own (Host b1 / HostName
+#      b1.<...>.telimatic.internal) is not covered. If ssh still asks the "authenticity of host"
+#      question for one of our hosts, answer no and report it, and put StrictHostKeyChecking yes
+#      in your alias block. No sudo.
 #   5. SIGN-IN. It asks for your Telimatic Google email and your username (the `username` of your
 #      row in the ansible `users` list; it is NOT always the part of your email before the @), and
 #      runs `step ssh login`. A browser opens for the Google sign-in. A username that starts with
@@ -127,9 +132,10 @@ PATH_MARK="# added by telimatic-setup: the step CLI"
 # ONE line below in ~/.ssh/known_hosts, ssh checks each host by that certificate:
 # no "authenticity of host ... can't be established" question on a first login to a
 # host our CA signed. A host that shows a key this CA did not sign for the name you
-# dialled is NOT refused by default: ssh falls back to the plain key and asks the
-# usual question (with StrictHostKeyChecking=yes it refuses). So if ssh ever asks
-# that question for a *.telimatic.internal name, answer no and report it.
+# dialled is NOT refused by ssh's default (StrictHostKeyChecking ask): ssh falls back
+# to the plain key and asks the usual question. So part 4 also writes SSH_CONFIG_BLOCK
+# (below) at the top of ~/.ssh/config: StrictHostKeyChecking yes for these names
+# only, and then ssh refuses such a host (decided 2026-12-14).
 #
 # This is the CA's PUBLIC key. It can check a host certificate; it cannot sign
 # anything, and it gives no access to any host. The pattern is the private names
@@ -143,6 +149,18 @@ HOST_CA_KEY='ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY
 HOST_CA_LINE="@cert-authority *.telimatic.internal ${HOST_CA_KEY}"
 # The comment line written above it, so a person reading known_hosts knows where it came from.
 HOST_CA_MARK="# added by telimatic-setup: the Telimatic SSH host CA (get.telimatic.com/setup)"
+
+# The ~/.ssh/config block. ssh uses the FIRST value it reads for each option, so the block
+# goes at the TOP of the file, where a "Host *" or a global "StrictHostKeyChecking no"
+# further down cannot win over it. Its last line, "Host *", gives the lines after the
+# block back to every host, so your own settings at the top of the file keep their meaning.
+SSH_CONFIG_BEGIN="# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>"
+SSH_CONFIG_END="# <<< telimatic-setup <<<"
+SSH_CONFIG_BLOCK="${SSH_CONFIG_BEGIN}
+Host *.telimatic.internal
+    StrictHostKeyChecking yes
+Host *
+${SSH_CONFIG_END}"
 
 usage() {
     # Printed inline rather than read out of $0: with `curl | bash`, $0 is "bash".
@@ -671,6 +689,7 @@ host_ca_fingerprint() {
 
 host_ca_install() {
     known_hosts_file
+    stale_copy_check "${KNOWN_HOSTS}"
     if host_ca_present; then
         say "SSH host CA: already in ${KNOWN_HOSTS}, nothing to do."
         return 0
@@ -689,6 +708,7 @@ host_ca_install() {
 
 host_ca_uninstall() {
     known_hosts_file
+    stale_copy_check "${KNOWN_HOSTS}"
     if [ ! -f "${KNOWN_HOSTS}" ] || ! grep -qxF -e "${HOST_CA_MARK}" -e "${HOST_CA_LINE}" "${KNOWN_HOSTS}"; then
         say "SSH host CA: not in ${KNOWN_HOSTS}, nothing to remove."
         return 0
@@ -699,15 +719,164 @@ host_ca_uninstall() {
     grep -vxF -e "${HOST_CA_MARK}" -e "${HOST_CA_LINE}" "${KNOWN_HOSTS}" > "${kept}" || rc=$?
     # grep exits 1 when no line is left (the file held only our two lines): that is fine.
     [ "${rc}" -le 1 ] || die "could not read ${KNOWN_HOSTS} (grep exit ${rc}); nothing was changed."
-    # Written back with cat, not mv, so the file keeps its owner and mode. A copy stays beside
-    # it until the write is done, so an interrupt in that moment loses nothing.
-    cp -p "${KNOWN_HOSTS}" "${KNOWN_HOSTS}.telimatic-setup.bak"
-    cat "${kept}" > "${KNOWN_HOSTS}"
-    rm -f "${KNOWN_HOSTS}.telimatic-setup.bak"
+    write_through_copy "${KNOWN_HOSTS}" "${kept}"
     if grep -qxF -e "${HOST_CA_MARK}" -e "${HOST_CA_LINE}" "${KNOWN_HOSTS}"; then
         die "the SSH host CA line is still in ${KNOWN_HOSTS} after it was removed."
     fi
     say "SSH host CA: removed from ${KNOWN_HOSTS}."
+}
+
+
+# The ~/.ssh/config block (SSH_CONFIG_BLOCK, above). "Done" means the file STARTS with the
+# block: a block further down would lose to a value read before it.
+ssh_config_file() {
+    SSH_CONFIG="${HOME}/.ssh/config"
+}
+
+ssh_config_done() {
+    [ -f "${SSH_CONFIG}" ] && [ "$(head -n 5 "${SSH_CONFIG}")" = "${SSH_CONFIG_BLOCK}" ]
+}
+
+# How many of our marker lines the file holds: "0 0" (none), "1 1" (one block), else broken.
+ssh_config_markers() {
+    local b=0 e=0
+    if [ -f "${SSH_CONFIG}" ]; then
+        b="$(grep -cxF -- "${SSH_CONFIG_BEGIN}" "${SSH_CONFIG}")" || true
+        e="$(grep -cxF -- "${SSH_CONFIG_END}" "${SSH_CONFIG}")" || true
+    fi
+    printf '%s %s\n' "${b}" "${e}"
+}
+
+# Writes the file with our block taken out to $1, and with the block on top when $2 is "top".
+ssh_config_rewrite() {
+    local out="$1" where="$2" markers=""
+    markers="$(ssh_config_markers)"
+    case "${markers}" in
+        "0 0") ;;
+        "1 1")
+            # The end line must come after the start line, or awk below would drop the rest of the file.
+            [ "$(grep -nxF -- "${SSH_CONFIG_BEGIN}" "${SSH_CONFIG}" | cut -d: -f1)" -lt \
+              "$(grep -nxF -- "${SSH_CONFIG_END}" "${SSH_CONFIG}" | cut -d: -f1)" ] ||
+                die "${SSH_CONFIG} holds a broken telimatic-setup block (its end line comes first). Fix it by hand: delete the lines \"${SSH_CONFIG_BEGIN}\" and \"${SSH_CONFIG_END}\" and what is between them, then run the script again." ;;
+        *) die "${SSH_CONFIG} holds a broken telimatic-setup block (${markers% *} start and ${markers#* } end lines). Fix it by hand: delete the lines from \"${SSH_CONFIG_BEGIN}\" to \"${SSH_CONFIG_END}\", then run the script again." ;;
+    esac
+    : > "${out}"
+    if [ "${where}" = "top" ]; then
+        printf '%s\n' "${SSH_CONFIG_BLOCK}" >> "${out}"
+    fi
+    if [ -f "${SSH_CONFIG}" ]; then
+        # Every line but ours, in order. A last line with no newline gets one.
+        awk -v b="${SSH_CONFIG_BEGIN}" -v e="${SSH_CONFIG_END}" '
+            $0 == b { skip = 1; next }
+            skip && $0 == e { skip = 0; next }
+            !skip { print }' "${SSH_CONFIG}" >> "${out}"
+    fi
+}
+
+# A copy left by an earlier run that was cut while it wrote FILE: stop, and name it. A new run
+# must not copy over it (the copy is the person's file as it was).
+stale_copy_check() {
+    local f="$1"
+    if [ -e "${f}.telimatic-setup.bak" ]; then
+        die "an earlier run was cut while it wrote ${f}. Your file as it was is ${f}.telimatic-setup.bak: compare the two, put back what you need, delete the .telimatic-setup.bak copy, then run the script again. Nothing was changed."
+    fi
+}
+
+# Writes FILE from NEW through a copy, keeping FILE's owner and mode (cat, not mv): the copy
+# stays beside it until the write is done, so a cut write loses nothing (stale_copy_check
+# finds it on the next run). A write that fails with FILE unchanged removes the copy again.
+write_through_copy() {
+    local f="$1" new="$2"
+    cp -p "${f}" "${f}.telimatic-setup.bak" || die "could not make a copy of ${f}; nothing was changed."
+    if ! cat "${new}" > "${f}"; then
+        if cmp -s "${f}" "${f}.telimatic-setup.bak"; then
+            rm -f "${f}.telimatic-setup.bak"
+            die "could not write ${f}; nothing was changed."
+        fi
+        die "could not write ${f}. Your file as it was is ${f}.telimatic-setup.bak: put it back by hand."
+    fi
+    rm -f "${f}.telimatic-setup.bak"
+}
+
+# Puts $1 in place as ~/.ssh/config (write_through_copy), or makes a new file, mode 0600.
+ssh_config_write() {
+    local new="$1"
+    if [ -f "${SSH_CONFIG}" ]; then
+        write_through_copy "${SSH_CONFIG}" "${new}"
+    else
+        ( umask 077 && cat "${new}" > "${SSH_CONFIG}" )
+    fi
+}
+
+ssh_config_install() {
+    ssh_config_file
+    stale_copy_check "${SSH_CONFIG}"
+    if ssh_config_done; then
+        say "SSH config: the strict host-key block is already at the top of ${SSH_CONFIG}, nothing to do."
+        return 0
+    fi
+    local new=""
+    if [ -e "${SSH_CONFIG}" ] && [ ! -w "${SSH_CONFIG}" ]; then
+        # A file this user may not write (a read-only link, as Nix home-manager makes): say what
+        # to add, and go on to the sign-in.
+        say "SSH config: ${SSH_CONFIG} is not writable, so it was NOT changed. Add these lines at its top yourself:"
+        printf '%s\n' "${SSH_CONFIG_BLOCK}" | sed 's/^/    /'
+        return 0
+    fi
+    if [ ! -d "${HOME}/.ssh" ]; then
+        mkdir -m 0700 "${HOME}/.ssh"
+    fi
+    new="$(mktemp "${TMPDIR_SELF:?}/ssh_config.XXXXXX")" || die "mktemp made no file in ${TMPDIR_SELF}."
+    [ -f "${new}" ] || die "mktemp made no file in ${TMPDIR_SELF}."
+    ssh_config_rewrite "${new}" top
+    ssh_config_write "${new}"
+    ssh_config_done || die "the strict host-key block is not at the top of ${SSH_CONFIG} after it was written."
+    say "SSH config: added the strict host-key block at the top of ${SSH_CONFIG} (*.telimatic.internal only)."
+}
+
+ssh_config_uninstall() {
+    ssh_config_file
+    stale_copy_check "${SSH_CONFIG}"
+    if [ "$(ssh_config_markers)" = "0 0" ]; then
+        say "SSH config: no telimatic-setup block in ${SSH_CONFIG}, nothing to remove."
+        return 0
+    fi
+    local new=""
+    new="$(mktemp "${TMPDIR_SELF:?}/ssh_config.XXXXXX")" || die "mktemp made no file in ${TMPDIR_SELF}."
+    [ -f "${new}" ] || die "mktemp made no file in ${TMPDIR_SELF}."
+    ssh_config_rewrite "${new}" none
+    ssh_config_write "${new}"
+    [ "$(ssh_config_markers)" = "0 0" ] || die "the telimatic-setup block is still in ${SSH_CONFIG} after it was removed."
+    say "SSH config: removed the strict host-key block from ${SSH_CONFIG}."
+}
+
+# What ssh itself will do for a *.telimatic.internal name: `ssh -G` prints the settings it
+# would use, read from every config file, and connects nowhere. Prints "true" (refuse an
+# unknown key), "ask", "false", ... or nothing when no ssh client is installed.
+ssh_strict_effective() {
+    command -v ssh >/dev/null 2>&1 || return 0
+    # No "exit" in awk: it would leave while ssh still writes, and under pipefail the SIGPIPE
+    # ssh then gets would be this function's exit code.
+    ssh -G "${1:-host.telimatic.internal}" </dev/null 2>/dev/null | awk '$1 == "stricthostkeychecking" && !seen { print $2; seen = 1 }'
+}
+
+# The plain "Host" names in ~/.ssh/config (no * ? !) that ssh sends to a *.telimatic.internal
+# HostName with a StrictHostKeyChecking other than yes, one per line. Our block cannot cover
+# them: ssh matches "Host" against the name typed, not against HostName. An Include is not read.
+ssh_alias_gaps() {
+    ssh_config_file
+    [ -f "${SSH_CONFIG}" ] || return 0
+    command -v ssh >/dev/null 2>&1 || return 0
+    local name="" out="" hn="" st=""
+    while IFS= read -r name; do
+        case "${name}" in ""|*.telimatic.internal) continue ;; esac
+        out="$(ssh -G "${name}" </dev/null 2>/dev/null)" || continue
+        hn="$(awk '$1 == "hostname" && !seen { print $2; seen = 1 }' <<<"${out}")"
+        st="$(awk '$1 == "stricthostkeychecking" && !seen { print $2; seen = 1 }' <<<"${out}")"
+        case "${hn}" in
+            *.telimatic.internal) [ "${st}" = "true" ] || printf '%s\n' "${name}" ;;
+        esac
+    done < <(awk 'tolower($1) == "host" { for (i = 2; i <= NF; i++) if ($i !~ /[*?!]/) print $i }' "${SSH_CONFIG}" | sort -u)
 }
 
 # ==========================================================================
@@ -791,6 +960,32 @@ verify() {
         say "  4. SSH host CA   : MISSING from ${KNOWN_HOSTS}. Run the script with --step."
         bad=1
     fi
+    local strict=""
+    strict="$(ssh_strict_effective "${VERIFY_HOST:+${VERIFY_HOST%.telimatic.internal}.telimatic.internal}")"
+    if [ "${strict}" = "true" ]; then
+        say "                     ok, ssh refuses an unknown host key for *.telimatic.internal (ssh -G)."
+    elif [ -z "${strict}" ]; then
+        say "                     CANNOT CHECK: ssh -G printed no StrictHostKeyChecking (no ssh client, or one too old)."
+        bad=1
+    else
+        ssh_config_file
+        say "                     NOT strict: ssh -G says StrictHostKeyChecking ${strict} for *.telimatic.internal."
+        if ssh_config_done; then
+            say "                     The block is at the top of ${SSH_CONFIG}, so ssh reads another file: it takes"
+            say "                     ~/.ssh/config from the home directory in the password database, not from \$HOME."
+        else
+            say "                     Run the script with --step: it puts the block at the top of ${SSH_CONFIG}."
+        fi
+        bad=1
+    fi
+    local alias=""
+    while IFS= read -r alias; do
+        [ -n "${alias}" ] || continue
+        say "                     NOT strict for your alias ${alias}: it goes to a *.telimatic.internal host, and ssh"
+        say "                     matches our block only against the name you type. Add StrictHostKeyChecking yes"
+        say "                     to your \"Host ${alias}\" block, or ssh to the full name."
+        bad=1
+    done <<<"$(ssh_alias_gaps)"
     keys="$(ssh-add -l </dev/null 2>/dev/null)" || true
     if grep -q -- '-CERT)' <<<"${keys}"; then
         say "  5. sign-in       : ok, the SSH agent holds a certificate."
@@ -979,6 +1174,16 @@ plan() {
         say "  4. SSH host CA   : add one @cert-authority line for *.telimatic.internal to ${KNOWN_HOSTS}"
         say "                     (key $(host_ca_fingerprint))."
     fi
+    ssh_config_file
+    if ssh_config_done; then
+        say "                     The strict host-key block is already at the top of ${SSH_CONFIG}, no change."
+    else
+        say "                     Put this block at the top of ${SSH_CONFIG} (the rest of the file stays as it is):"
+        printf '%s\n' "${SSH_CONFIG_BLOCK}" | sed 's/^/                       | /'
+    fi
+    say "                     ssh matches it against the name you type: for an alias of your own that goes"
+    say "                     to one of our hosts, add StrictHostKeyChecking yes to that alias. If ssh still asks"
+    say "                     \"authenticity of host\" for one of our hosts, answer no and report it."
     if [ "${NO_LOGIN}" = 1 ]; then
         say "  5. sign-in       : skipped (--no-login)."
     elif [ -n "${EMAIL}" ]; then
@@ -1034,10 +1239,11 @@ main() {
         uninstall)
             ca_uninstall
             if step_as_sudo; then
-                say "NOTE: run under sudo, so step's settings and the SSH host CA line were not removed. Run this script again as yourself with --uninstall."
+                say "NOTE: run under sudo, so step's settings, the SSH host CA line and the SSH config block were not removed. Run this script again as yourself with --uninstall."
             else
                 step_unconfig
                 host_ca_uninstall
+                ssh_config_uninstall
             fi
             return 0
             ;;
@@ -1070,6 +1276,7 @@ main() {
             if [ "${STEP}" = "${STEP_BIN_DIR}/step" ]; then path_fix; fi
             step_config
             host_ca_install
+            ssh_config_install
             login
         fi
     fi

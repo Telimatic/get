@@ -144,7 +144,9 @@
   <h2>Team setup (CA, step CLI, SSH host trust, SSH certificate)</h2>
   <p>
     One command to log in to our servers with your Telimatic Google account. It also installs
-    the <code>step</code> CLI, adds our SSH host CA to <code>~/.ssh/known_hosts</code>, and signs
+    the <code>step</code> CLI, adds our SSH host CA to <code>~/.ssh/known_hosts</code>, puts a short
+    block at the top of <code>~/.ssh/config</code> so ssh refuses a <code>*.telimatic.internal</code>
+    host whose key our CA did not sign (<code>StrictHostKeyChecking yes</code>), and signs
     you in for an SSH certificate (16 hours). Turn on WARP first. You do not need the ansible
     repository. It is new and not yet run on a real Mac or Windows PC; see the
     <a href="https://github.com/Telimatic/get/blob/main/README.md">README</a>.
@@ -164,8 +166,12 @@
   <p>
     The SSH host CA line, to add by hand if you do not run the script:
     <a href="https://get.telimatic.com/ssh/known_hosts">ssh/known_hosts</a>
-    (key fingerprint <code>SHA256:Vg7bjM2AUVjUzv1JsCfBC3s+nGR3/ZF+o8BdBxaMoUQ</code>).
+    (key fingerprint <code>SHA256:Vg7bjM2AUVjUzv1JsCfBC3s+nGR3/ZF+o8BdBxaMoUQ</code>), and at the
+    top of <code>~/.ssh/config</code>:
   </p>
+  <pre><code>Host *.telimatic.internal
+    StrictHostKeyChecking yes
+Host *</code></pre>
 
   <h2>The certificate</h2>
   <table>

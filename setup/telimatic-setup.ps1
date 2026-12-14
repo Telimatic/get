@@ -24,8 +24,13 @@
          https://ssh-ca.telimatic.internal and this certificate as its root.
       4. SSH HOST TRUST. One `@cert-authority` line in %USERPROFILE%\.ssh\known_hosts: ssh then
          checks every *.telimatic.internal host by its host certificate, so a first login to a
-         host our CA signed asks no "authenticity of host" question. If ssh EVER asks that
-         question for a *.telimatic.internal name, answer no and report it.
+         host our CA signed asks no "authenticity of host" question. And a short block at the
+         top of %USERPROFILE%\.ssh\config sets StrictHostKeyChecking yes for
+         *.telimatic.internal, so ssh REFUSES a host whose key our CA did not sign ("Host key
+         verification failed") instead of asking. ssh matches that block against the name you
+         TYPE: an alias of your own (Host b1 / HostName b1.<...>.telimatic.internal) is not
+         covered. If ssh still asks the "authenticity of host" question for one of our hosts,
+         answer no and report it, and put StrictHostKeyChecking yes in your alias block.
       5. SIGN-IN. It asks your Telimatic Google email and your username (the `username` of your
          row in the ansible `users` list; NOT always the part of your email before the @) and
          runs `step ssh login`. A browser opens for the Google sign-in. An `ext-` username (an
@@ -129,6 +134,14 @@ $TelimaticStepCaUrl = 'https://ssh-ca.telimatic.internal'
 $TelimaticHostCaKey = 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBF8JNgZmEjwbuJu/MdTGhrttdvBPYBrquN4NX2dQzn5gU/AR1L3GkuXe6UCehDQaX99a3yBU5Q9B+HSzEsngIlw='
 $TelimaticHostCaLine = "@cert-authority *.telimatic.internal $TelimaticHostCaKey"
 $TelimaticHostCaMark = '# added by telimatic-setup: the Telimatic SSH host CA (get.telimatic.com/setup)'
+# The %USERPROFILE%\.ssh\config block, line by line; the same block as in telimatic-setup.sh.
+$TelimaticSshConfigBlock = @(
+    '# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>'
+    'Host *.telimatic.internal'
+    '    StrictHostKeyChecking yes'
+    'Host *'
+    '# <<< telimatic-setup <<<'
+)
 
 function Stop-TelimaticSetup([string]$Message) {
     Write-Host "ERROR: $Message" -ForegroundColor Red
@@ -519,6 +532,7 @@ function Test-TelimaticHostCaPresent([string]$Path) {
 
 # Returns 'done' or 'written'.
 function Install-TelimaticHostCa([string]$Path) {
+    Assert-TelimaticNoStaleCopy $Path
     if (Test-TelimaticHostCaPresent $Path) {
         Write-Host "SSH host CA: already in $Path, nothing to do."
         return 'done'
@@ -539,7 +553,37 @@ function Install-TelimaticHostCa([string]$Path) {
     return 'written'
 }
 
+# A copy left by an earlier run that was cut while it wrote $Path: stop, and name it. A new run
+# must not copy over it (the copy is the person's file as it was).
+function Assert-TelimaticNoStaleCopy([string]$Path) {
+    if (Test-Path -LiteralPath ($Path + '.telimatic-setup.bak')) {
+        Stop-TelimaticSetup "an earlier run was cut while it wrote $Path. Your file as it was is $Path.telimatic-setup.bak: compare the two, put back what you need, delete the .telimatic-setup.bak copy, then run this script again. Nothing was changed."
+    }
+}
+
+# Writes $Text to the existing file $Path through a copy beside it: the copy stays until the
+# write is done, so a cut write loses nothing (Assert-TelimaticNoStaleCopy finds it next time).
+# A write that fails with the file unchanged removes the copy again.
+function Write-TelimaticThroughCopy([string]$Path, [string]$Text) {
+    $backup = $Path + '.telimatic-setup.bak'
+    Copy-Item -LiteralPath $Path -Destination $backup -Force
+    try {
+        [IO.File]::WriteAllText($Path, $Text)
+    } catch {
+        $why = $_.Exception.Message
+        $same = $false
+        try { $same = ([Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes($backup))) } catch { }
+        if ($same) {
+            Remove-Item -LiteralPath $backup -Force
+            Stop-TelimaticSetup "could not write $Path; nothing was changed. ($why)"
+        }
+        Stop-TelimaticSetup "could not write $Path. Your file as it was is $($backup): put it back by hand. ($why)"
+    }
+    Remove-Item -LiteralPath $backup -Force
+}
+
 function Uninstall-TelimaticHostCa([string]$Path) {
+    Assert-TelimaticNoStaleCopy $Path
     $lines = @(Get-TelimaticKnownHostsLines $Path)
     $kept = @($lines | Where-Object { $_ -cne $TelimaticHostCaMark -and $_ -cne $TelimaticHostCaLine })
     if ($kept.Count -eq $lines.Count) {
@@ -548,15 +592,108 @@ function Uninstall-TelimaticHostCa([string]$Path) {
     }
     $text = ''
     if ($kept.Count -gt 0) { $text = ($kept -join "`n") + "`n" }
-    # A copy stays beside it until the write is done, so an interrupt in that moment loses nothing.
-    $backup = $Path + '.telimatic-setup.bak'
-    Copy-Item -LiteralPath $Path -Destination $backup -Force
-    [IO.File]::WriteAllText($Path, $text)
-    Remove-Item -LiteralPath $backup -Force
+    Write-TelimaticThroughCopy $Path $text
     if (Test-TelimaticHostCaPresent $Path) {
         Stop-TelimaticSetup "the SSH host CA line is still in $Path after it was removed."
     }
     Write-Host "SSH host CA: removed from $Path."
+}
+
+# ==========================================================================
+# Part 4, second half: the %USERPROFILE%\.ssh\config block. ssh uses the FIRST value it
+# reads for each option, so the block goes at the TOP of the file, where a "Host *" or a
+# global "StrictHostKeyChecking no" further down cannot win over it. Its last line,
+# "Host *", gives the lines after it back to every host. Why the block exists: the
+# HOST CA block in telimatic-setup.sh. -Uninstall takes out exactly the block.
+# ==========================================================================
+# The config's lines, read as strict UTF-8: a file in another encoding (an ANSI byte) would be
+# written back with that byte replaced, so it stops the run with the file unchanged instead.
+function Get-TelimaticSshConfigLines([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    try {
+        return @([IO.File]::ReadAllLines($Path, (New-Object Text.UTF8Encoding($false, $true))))
+    } catch [Text.DecoderFallbackException] {
+        Stop-TelimaticSetup "$Path is not UTF-8 text, so this script does not rewrite it. Nothing was changed. Add these lines at its top yourself, then run this script again: $($TelimaticSshConfigBlock -join ' / ')"
+    }
+}
+
+function Get-TelimaticSshConfigPath {
+    return (Join-Path (Split-Path -Parent (Get-TelimaticKnownHostsPath)) 'config')
+}
+
+# "Done" means the file STARTS with the block: a block further down would lose.
+function Test-TelimaticSshConfigDone([string]$Path) {
+    $lines = @(Get-TelimaticSshConfigLines $Path)
+    if ($lines.Count -lt $TelimaticSshConfigBlock.Count) { return $false }
+    for ($i = 0; $i -lt $TelimaticSshConfigBlock.Count; $i++) {
+        if ($lines[$i] -cne $TelimaticSshConfigBlock[$i]) { return $false }
+    }
+    return $true
+}
+
+function Test-TelimaticSshConfigHasBlock([string]$Path) {
+    $lines = @(Get-TelimaticSshConfigLines $Path)
+    return (($lines -ccontains $TelimaticSshConfigBlock[0]) -or ($lines -ccontains $TelimaticSshConfigBlock[-1]))
+}
+
+# The file's lines with our block taken out. Stops on a broken block (a start or end line
+# alone, two of them, or the end before the start), so nothing of the person's is dropped.
+function Get-TelimaticSshConfigOthers([string]$Path) {
+    $lines = @(Get-TelimaticSshConfigLines $Path)
+    $begin = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -ceq $TelimaticSshConfigBlock[0]) { $i } })
+    $end = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -ceq $TelimaticSshConfigBlock[-1]) { $i } })
+    if ($begin.Count -eq 0 -and $end.Count -eq 0) { return ,$lines }
+    if ($begin.Count -ne 1 -or $end.Count -ne 1 -or $end[0] -lt $begin[0]) {
+        Stop-TelimaticSetup "$Path holds a broken telimatic-setup block. Fix it by hand: delete the lines from '$($TelimaticSshConfigBlock[0])' to '$($TelimaticSshConfigBlock[-1])', then run this script again."
+    }
+    $others = @()
+    if ($begin[0] -gt 0) { $others += $lines[0..($begin[0] - 1)] }
+    if ($end[0] -lt $lines.Count - 1) { $others += $lines[($end[0] + 1)..($lines.Count - 1)] }
+    return ,$others
+}
+
+# Writes the lines back with the file's own line ending, keeping a copy beside it until the
+# write is done, so an interrupt in that moment loses nothing.
+function Write-TelimaticSshConfig([string]$Path, $Lines) {
+    $nl = "`n"
+    if ((Test-Path -LiteralPath $Path) -and ([IO.File]::ReadAllText($Path).Contains("`r`n"))) { $nl = "`r`n" }
+    $text = ''
+    if (@($Lines).Count -gt 0) { $text = (@($Lines) -join $nl) + $nl }
+    if (Test-Path -LiteralPath $Path) {
+        Write-TelimaticThroughCopy $Path $text
+    } else {
+        [IO.File]::WriteAllText($Path, $text)
+    }
+}
+
+# Returns 'done' or 'written'.
+function Install-TelimaticSshConfig([string]$Path) {
+    Assert-TelimaticNoStaleCopy $Path
+    if (Test-TelimaticSshConfigDone $Path) {
+        Write-Host "SSH config: the strict host-key block is already at the top of $Path, nothing to do."
+        return 'done'
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+    $others = Get-TelimaticSshConfigOthers $Path
+    Write-TelimaticSshConfig $Path (@($TelimaticSshConfigBlock) + @($others))
+    if (-not (Test-TelimaticSshConfigDone $Path)) {
+        Stop-TelimaticSetup "the strict host-key block is not at the top of $Path after it was written."
+    }
+    Write-Host "SSH config: added the strict host-key block at the top of $Path (*.telimatic.internal only)."
+    return 'written'
+}
+
+function Uninstall-TelimaticSshConfig([string]$Path) {
+    Assert-TelimaticNoStaleCopy $Path
+    if (-not (Test-TelimaticSshConfigHasBlock $Path)) {
+        Write-Host "SSH config: no telimatic-setup block in $Path, nothing to remove."
+        return
+    }
+    Write-TelimaticSshConfig $Path (Get-TelimaticSshConfigOthers $Path)
+    if (Test-TelimaticSshConfigHasBlock $Path) {
+        Stop-TelimaticSetup "the telimatic-setup block is still in $Path after it was removed."
+    }
+    Write-Host "SSH config: removed the strict host-key block from $Path."
 }
 
 # ==========================================================================
@@ -687,6 +824,15 @@ function Write-TelimaticPlan($Cert, [string]$Mode, [string]$Location, [string]$S
     $knownHosts = Get-TelimaticKnownHostsPath
     if (Test-TelimaticHostCaPresent $knownHosts) { Write-Host "  4. SSH host CA   : already in $knownHosts, no change." }
     else { Write-Host "  4. SSH host CA   : add one @cert-authority line for *.telimatic.internal to $knownHosts." }
+    $sshConfig = Get-TelimaticSshConfigPath
+    if (Test-TelimaticSshConfigDone $sshConfig) { Write-Host "                     The strict host-key block is already at the top of $sshConfig, no change." }
+    else {
+        Write-Host "                     Put this block at the top of $sshConfig (the rest of the file stays as it is):"
+        foreach ($l in $TelimaticSshConfigBlock) { Write-Host "                       | $l" }
+    }
+    Write-Host '                     ssh matches it against the name you type: for an alias of your own that goes'
+    Write-Host '                     to one of our hosts, add StrictHostKeyChecking yes to that alias. If ssh still asks'
+    Write-Host '                     "authenticity of host" for one of our hosts, answer no and report it.'
     if ($SkipLogin) { Write-Host '  5. sign-in       : skipped.' }
     elseif ($Mail) { Write-Host "  5. sign-in       : $(Get-TelimaticLoginCommand $Mail $Username)  (a browser opens)" }
     elseif ($Mode -eq 'show') { Write-Host '  5. sign-in       : ask your email and username, then run step ssh login (a browser opens).' }
@@ -748,6 +894,7 @@ function Invoke-TelimaticSetup {
             }
         }
         Uninstall-TelimaticHostCa (Get-TelimaticKnownHostsPath)
+        Uninstall-TelimaticSshConfig (Get-TelimaticSshConfigPath)
         return
     }
 
@@ -781,6 +928,7 @@ function Invoke-TelimaticSetup {
         $files = Get-TelimaticStepFiles ((& $stepExe path) | Select-Object -First 1)
         $config = Set-TelimaticStepConfig $files
         [void](Install-TelimaticHostCa (Get-TelimaticKnownHostsPath))
+        [void](Install-TelimaticSshConfig (Get-TelimaticSshConfigPath))
         if (-not $skipLogin) {
             if (-not $Email) {
                 Write-Host 'Sign-in: skipped (no email given). Later, with WARP on:'

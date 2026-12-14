@@ -7,7 +7,8 @@
 # script runs), then checks: the archive name and pin per processor; the provisioner rule; the
 # PEM it writes is ca/telimatic-internal-root-ca.crt; step's settings (no byte-order mark,
 # a second call changes nothing, another CA's file is left alone); the SSH host CA line in
-# known_hosts (added once, after the person's lines, and taken out again); a download that is not the
+# known_hosts (added once, after the person's lines, and taken out again); the ~/.ssh/config
+# block (at the top, once, moved back to the top, a broken one refused, CRLF kept); a download that is not the
 # pinned archive installs nothing; with -WindowsZip, the real archive passes its pin and unpacks
 # step.exe. Then it runs the whole script: -Show exits 0 and changes nothing; on a non-Windows
 # OS any other mode stops with an error and no change; and neither `irm | iex` nor the
@@ -114,6 +115,63 @@ try {
     Uninstall-TelimaticHostCa $kh2
     Check ((Test-Path -LiteralPath $kh2) -and [IO.File]::ReadAllText($kh2) -eq '') 'a known_hosts that held only our lines is left empty'
 
+    # --- the %USERPROFILE%\.ssh\config block (part 4): at the TOP of the file, above the person's
+    # lines; a second call changes nothing; a block further down is moved to the top; a broken block
+    # stops with the file unchanged; a CRLF file stays CRLF; the uninstall leaves the person's lines.
+    # The expected block is written out here, not read from the script.
+    $block = "# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>`nHost *.telimatic.internal`n    StrictHostKeyChecking yes`nHost *`n# <<< telimatic-setup <<<`n"
+    $sc = Join-Path (Join-Path $tmp 'sc-home') 'config'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $sc) | Out-Null
+    [IO.File]::WriteAllText($sc, "Host *`n    StrictHostKeyChecking no")
+    $s1 = Install-TelimaticSshConfig $sc
+    $want = $block + "Host *`n    StrictHostKeyChecking no`n"
+    Check ($s1 -eq 'written' -and [IO.File]::ReadAllText($sc) -ceq $want) "ssh config is the block, then the person's lines ($s1)"
+    (Get-Item $sc).LastWriteTime = $past
+    $s2 = Install-TelimaticSshConfig $sc
+    Check ($s2 -eq 'done' -and [IO.File]::ReadAllText($sc) -ceq $want -and (Get-Item $sc).LastWriteTime -eq $past) "a second call changes nothing ($s2)"
+    Check ([IO.File]::ReadAllBytes($sc)[0] -eq [byte][char]'#') 'ssh config has no byte-order mark'
+    Uninstall-TelimaticSshConfig $sc
+    Check ([IO.File]::ReadAllText($sc) -ceq "Host *`n    StrictHostKeyChecking no`n") 'the uninstall leaves only the person''s lines'
+    $above = "Host *.telimatic.internal`n    StrictHostKeyChecking ask`n"
+    [IO.File]::WriteAllText($sc, $above + $block)
+    [void](Install-TelimaticSshConfig $sc)
+    Check ([IO.File]::ReadAllText($sc) -ceq ($block + $above)) 'a block further down is moved to the top, once'
+    [IO.File]::WriteAllText($sc, "Host a`r`n    User al`r`n")
+    [void](Install-TelimaticSshConfig $sc)
+    Check ([IO.File]::ReadAllText($sc) -ceq ($block.Replace("`n", "`r`n") + "Host a`r`n    User al`r`n")) 'a CRLF file stays CRLF'
+    foreach ($broken in @("# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>`nHost a`n",
+                          "# <<< telimatic-setup <<<`nHost a`n# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>`n")) {
+        [IO.File]::WriteAllText($sc, $broken)
+        $msg = ''
+        try { [void](Install-TelimaticSshConfig $sc) } catch { $msg = $_.Exception.Message }
+        Check ($msg -match 'broken telimatic-setup block' -and [IO.File]::ReadAllText($sc) -ceq $broken) "a broken block stops the run and leaves the file as it is ($msg)"
+    }
+    # A copy beside the file is what a cut write leaves (the person's file as it was): the next
+    # call stops, names it, and changes neither file. Same for known_hosts.
+    foreach ($f in @($sc, $kh)) {
+        [IO.File]::WriteAllText($f, "Host z`n")
+        [IO.File]::WriteAllText($f + '.telimatic-setup.bak', "Host a`n    User al`n")
+        $msgs = @()
+        foreach ($call in @({ [void](Install-TelimaticSshConfig $f) }, { Uninstall-TelimaticSshConfig $f }, { [void](Install-TelimaticHostCa $f) }, { Uninstall-TelimaticHostCa $f })) {
+            $m = ''
+            try { & $call } catch { $m = $_.Exception.Message }
+            $msgs += $m
+        }
+        Check ((@($msgs | Where-Object { $_ -match 'an earlier run was cut while it wrote' }).Count -eq 4) -and [IO.File]::ReadAllText($f) -ceq "Host z`n" -and [IO.File]::ReadAllText($f + '.telimatic-setup.bak') -ceq "Host a`n    User al`n") "with a copy beside $(Split-Path -Leaf $f), every install and uninstall stops and changes neither file"
+        Remove-Item -LiteralPath ($f + '.telimatic-setup.bak') -Force
+    }
+    # A config that is not UTF-8 (an ANSI 0xE9 byte) would be written back with that byte replaced:
+    # the call stops and the bytes stay.
+    $ansi = [byte[]](0x48,0x6F,0x73,0x74,0x20,0x63,0x61,0x66,0xE9,0x0A)
+    [IO.File]::WriteAllBytes($sc, $ansi)
+    $msg = ''
+    try { [void](Install-TelimaticSshConfig $sc) } catch { $msg = $_.Exception.Message }
+    Check ($msg -match 'is not UTF-8 text' -and ([Convert]::ToBase64String([IO.File]::ReadAllBytes($sc)) -ceq [Convert]::ToBase64String($ansi))) "a config that is not UTF-8 stops the call, bytes unchanged ($msg)"
+    $sc2 = Join-Path (Join-Path $tmp 'sc-new') 'config'
+    [void](Install-TelimaticSshConfig $sc2)
+    Check ([IO.File]::ReadAllText($sc2) -ceq $block) 'a new ssh config holds the block only'
+    Check ((Split-Path -Leaf (Get-TelimaticSshConfigPath)) -eq 'config' -and (Split-Path -Parent (Get-TelimaticSshConfigPath)) -eq (Split-Path -Parent (Get-TelimaticKnownHostsPath))) 'the ssh config is beside known_hosts'
+
     # --- a download that is not the pinned archive installs nothing
     $bad = Join-Path $tmp 'step_windows_0.31.0_amd64.zip'
     [IO.File]::WriteAllText($bad, 'not the step archive')
@@ -162,6 +220,7 @@ try {
     Check ($LASTEXITCODE -eq 0 -and $out -match 'step ssh login jane@example.org --provisioner google-outside --principal ext-jane' -and $out -match 'nothing was changed') "-Show exits 0, names the sign-in, changes nothing`n$out"
     $now = (@(Get-ChildItem -Force -Recurse $childHome | ForEach-Object FullName) | Sort-Object) -join "`n"
     Check ($now -eq $baseline) "-Show writes nothing in HOME`n$now"
+    Check ($out -match '\| Host \*\.telimatic\.internal' -and $out -match '\|     StrictHostKeyChecking yes') "-Show prints the ssh config block it would write`n$out"
     if (-not (Test-TelimaticOnWindows)) {
         $out = & pwsh -NoProfile -File $script -Step -NoLogin 2>&1 | Out-String
         Check ($LASTEXITCODE -ne 0 -and $out -match 'WINDOWS settings' -and ((@(Get-ChildItem -Force -Recurse $childHome | ForEach-Object FullName) | Sort-Object) -join "`n") -eq $baseline) "off Windows, -Step stops with an error and changes nothing`n$out"

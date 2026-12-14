@@ -1,0 +1,9 @@
+# Who must approve a change to this repository: one named owner, no team (decided 2026-12-14).
+# GitHub Pages serves EVERY file on main at get.telimatic.com, and index.html and README.md tell
+# people what to pipe into a shell (curl | bash, irm | iex) and which fingerprints to compare. So
+# the owner covers the whole repository, new paths included, not only setup/, ca/ and ssh/.
+#
+# This file only names the owner. The owner's review becomes REQUIRED only when the ruleset on
+# main has "Require review from Code Owners" turned on, a separate step after this file is on
+# main (GitHub reads CODEOWNERS from the base branch of each pull request).
+* @johnturric
