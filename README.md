@@ -229,3 +229,15 @@ domain itself and needs the proxy off to do it).
 site and each file should stay well under 100MB. If Telimatic ever needs to publish something
 sizable from this domain, that goes to object storage (S3 or an OCI bucket) behind its own
 route, not into this repository.
+
+## Who a commit names
+
+This repository is public, and its history stays readable for good. So every commit is by the owner
+(John Turric `<john@telimatic.com>`) or by our GitHub App `telimatic-workbench`, which merges. CI
+(`tools/check-commit-identity.py`, in the required check `verify`) reads the author, the committer
+and each `...-by:` trailer of every commit and fails on any other name or address. Before the first
+commit in a fresh clone:
+
+```sh
+git config user.name "John Turric" && git config user.email john@telimatic.com
+```

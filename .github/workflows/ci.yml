@@ -10,6 +10,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the identity check reads every commit
+
+      # This job is the check that the ruleset on main requires, so the step is here and not in a
+      # job of its own. On a pull request it reads the branch's own head, not GitHub's test merge.
+      - name: every commit carries a listed identity
+        env:
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 -m unittest discover -s tests/commit-identity -v
+          python3 -I tools/check-commit-identity.py "$TIP"
 
       - name: shellcheck ca/install.sh
         run: |
