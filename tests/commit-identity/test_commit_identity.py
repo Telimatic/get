@@ -61,6 +61,29 @@ class CommitIdentity(unittest.TestCase):
                 self.assertNotIn("pat@example.com", out.lower())
                 subprocess.run(["git", "update-ref", "-d", "HEAD"], cwd=self.repo, check=True, env=self.env)
 
+    def test_the_app_is_its_id_not_its_name(self):
+        # Bot-identity review b119: after an App rename GitHub writes the new slug with the same id.
+        renamed = ("renamed-app[bot]", "368432519+renamed-app[bot]@users.noreply.github.com")
+        self.commit(renamed, renamed, "x\n\nCo-authored-by: renamed-app[bot] <" + renamed[1] + ">")
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+
+    def test_another_id_or_a_mixed_slug_fails(self):
+        cases = {
+            "another App's id under our App's name": (
+                "telimatic-workbench[bot]", "1+telimatic-workbench[bot]@users.noreply.github.com"),
+            "our id with a slug in the address that is not the name": (
+                "telimatic-workbench[bot]", "368432519+someone-else[bot]@users.noreply.github.com"),
+            "our id with a name that is no bot": (
+                "Pat Example", "368432519+Pat Example@users.noreply.github.com"),
+        }
+        for name, pair in cases.items():
+            with self.subTest(name):
+                self.commit(author=pair)
+                code, out = self.check()
+                self.assertEqual(code, 1, out)
+                subprocess.run(["git", "update-ref", "-d", "HEAD"], cwd=self.repo, check=True, env=self.env)
+
     def test_a_wrong_name_with_the_right_address_fails(self):
         self.commit(author=(OTHER[0], JOHN[1]))
         self.assertEqual(self.check()[0], 1)

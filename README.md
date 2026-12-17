@@ -233,7 +233,8 @@ route, not into this repository.
 ## Who a commit names
 
 This repository is public, and its history stays readable for good. So every commit is by the owner
-(John Turric `<john@telimatic.com>`) or by our GitHub App `telimatic-workbench`, which merges. CI
+(John Turric `<john@telimatic.com>`) or by our GitHub App `telimatic-workbench`, which merges. The App is
+checked by its bot's numeric user id (368432519), not its name, so a rename of the App does not stop it. CI
 (`tools/check-commit-identity.py`, in the required check `verify`) reads the author, the committer
 and each `...-by:` trailer of every commit and fails on any other name or address. Before the first
 commit in a fresh clone:

@@ -22,12 +22,23 @@ import subprocess
 import sys
 
 OWNER = "John Turric"
-BOT = "telimatic-workbench[bot]"
 PEOPLE = {
     (OWNER, "john@telimatic.com"),
     (OWNER, "285459080+johnturric@users.noreply.github.com"),  # his edits on github.com
-    (BOT, f"368432519+{BOT}@users.noreply.github.com"),  # the App that opens and merges our PRs
 }
+# The App that opens and merges our PRs, telimatic-workbench, by its bot's numeric GitHub user id
+# (gh api 'users/telimatic-workbench[bot]' --jq .id). GitHub writes a bot's commits as
+# "<slug>[bot] <id>+<slug>[bot]@users.noreply.github.com". An App rename changes the slug and keeps
+# the id, so the pair passes when its id is this one and its name and address carry the same
+# slug: a rename does not stop the App's commits, and another App's id does not pass
+# (bot-identity review b119, 2026-12-17).
+BOT_ID = 368432519
+BOT_PAIR = re.compile(rf"([a-z0-9][a-z0-9-]*\[bot\])\x00{BOT_ID}\+\1@users\.noreply\.github\.com")
+
+
+def listed(pair):
+    """One of PEOPLE, or the App's bot by its id."""
+    return pair in PEOPLE or BOT_PAIR.fullmatch("\x00".join(pair)) is not None
 # GitHub commits a web merge itself. It is never the author.
 COMMITTERS = PEOPLE | {("GitHub", "noreply@github.com")}
 TRAILER = re.compile(r"^[ \t]*[\w-]+-by:[ \t]*(.*?)[ \t]*<([^<>]*)>", re.I | re.M)
@@ -36,11 +47,11 @@ TRAILER = re.compile(r"^[ \t]*[\w-]+-by:[ \t]*(.*?)[ \t]*<([^<>]*)>", re.I | re.
 def problems(author, committer, message):
     """What is wrong with one commit. The wrong value itself is not printed: the log is public."""
     found = []
-    if author not in PEOPLE:
+    if not listed(author):
         found.append("author")
-    if committer not in COMMITTERS:
+    if not (listed(committer) or committer in COMMITTERS):
         found.append("committer")
-    if any(pair not in PEOPLE for pair in TRAILER.findall(message)):
+    if any(not listed(pair) for pair in TRAILER.findall(message)):
         found.append("a -by: trailer")
     return found
 
