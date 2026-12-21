@@ -242,6 +242,8 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
         function Get-RigLogins { $f = Join-Path $script:caseDir 'logins'; if (Test-Path $f) { return @([IO.File]::ReadAllLines($f)) }; return @() }
         # 'Continue' in this function only: under 'Stop', 5.1 makes a program's stderr line an error.
         function Invoke-RigCmd([string]$Path) { $ErrorActionPreference = 'Continue'; return ((& cmd /c $Path 2>&1 | ForEach-Object { "$_" }) -join "`n") }
+        # The whole standard output of ssh for one of our names.
+        function Get-RigSshOutput([string]$Config) { $ErrorActionPreference = 'Continue'; return (@(& ssh -G -F $Config host1.telimatic.internal 2>$null) -join "`n") }
         # Runs the sign-in: @{ Ok; Text }.
         function Invoke-RigLogin([string]$Server = '') {
             $out = @(Invoke-TelimaticLogin $exe '' $Server 6>&1)
@@ -267,6 +269,13 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
             if (Test-TelimaticOnWindows) {
                 Check ((Get-TelimaticSshSetting $config 'web1.example.oci' 'user') -ceq 'jsmith') 'ssh -G for a short name: the username'
                 Check ($cfgText.Contains($TelimaticSshHeld)) "Windows ssh runs the Match exec line, so the block has it`n$cfgText"
+                # Windows ssh gives the `exec` command its own standard output, which is the data of scp, sftp,
+                # git and rsync: so all that ssh prints must be the same as with a block that has no `exec`.
+                $noExec = Join-Path $script:caseDir 'no-exec'
+                [IO.File]::WriteAllLines($noExec, [string[]](Get-TelimaticSshConfigBlock 'jsmith' $true))
+                $want = Get-RigSshOutput $noExec
+                $got = Get-RigSshOutput $config
+                Check ($want -match '(?m)^user jsmith$' -and $got -ceq $want) "with the certificate in the agent, the exec line writes nothing on ssh's standard output`n$(@($got -split "`n" | Where-Object { ($want -split "`n") -cnotcontains $_ }) -join "`n")"
                 Clear-RigAgent
                 Check ((Get-TelimaticSshSetting $config 'host1.telimatic.internal' 'user') -cne 'jsmith') 'ssh -G with no certificate: the username is gone again'
                 $cmd = Get-TelimaticLoginCmdPath
