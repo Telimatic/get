@@ -286,21 +286,17 @@ class Case:
         """The real ssh-agent, empty. In /tmp: a socket's path may have about 104 letters on macOS.
         ssh-agent starts the command only when it listens, so the line with its process number says
         that it is ready. It lives as long as the command: `cat` ends when this rig is gone, however
-        it ended (also with SIGKILL), and the agent then ends itself within 10 seconds."""
+        it ended (also with SIGKILL); then the shell ends the agent and removes its folder."""
         self.agent_dir = tempfile.mkdtemp(prefix="tsr-", dir="/tmp")
         sock = os.path.join(self.agent_dir, "a")
-        self.agent_life = subprocess.Popen(["ssh-agent", "-a", sock, "sh", "-c", 'echo "$SSH_AGENT_PID"; exec cat'],
+        life = 'echo "$SSH_AGENT_PID"; cat; kill "$SSH_AGENT_PID"; rm -rf "$0"'
+        self.agent_life = subprocess.Popen(["ssh-agent", "-a", sock, "sh", "-c", life, self.agent_dir],
                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.agent_pid = int(self.agent_life.stdout.readline())
+        self.agent_life.stdout.readline()     # its process number: it listens now
         return sock
 
     def stop(self):
-        try:
-            os.kill(self.agent_pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        self.agent_life.communicate()     # closes its input, so `cat` ends too
-        shutil.rmtree(self.agent_dir, ignore_errors=True)
+        self.agent_life.communicate()     # closes its input: `cat` ends, and the shell ends the agent
 
     def agent(self, *args):
         return subprocess.run(["ssh-add", *args], env=self.env, capture_output=True, text=True,
