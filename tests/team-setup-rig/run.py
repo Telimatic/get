@@ -673,7 +673,7 @@ def case_ssh_signs_in_by_itself(root):
         (first[:2] == ("jsmith@" + FULL, 1) and "https://google.example/auth" in first[2], f"a short name with no certificate: one browser, then our username and the full name: {first}"),
         (second[:2] == ("jsmith@" + FULL, 0) and "telimatic-login" not in second[2], f"the next ssh opens none and says nothing: {second}"),
         (aws[:2] == ("jsmith@web1.example.aws.telimatic.internal", 0), f"the other short form: {aws}"),
-        ((strict["hostname"], strict["stricthostkeychecking"], strict["identityagent"]) == (FULL, "true", "SSH_AUTH_SOCK"),
+        ((strict["hostname"], strict["stricthostkeychecking"], strict.get("identityagent")) == (FULL, "true", "SSH_AUTH_SOCK"),
          f"ssh -G for a short name: strict host keys and the agent with the certificate: {strict['stricthostkeychecking']}"),
         (other[1] == 0 and other[0].endswith("@other.example.org") and not other[0].startswith("jsmith@"), f"another host: no browser, no change: {other}"),
         (ended[:2] == ("jsmith@" + FULL, 1), f"a certificate that has ended but is still in the agent counts as none: {ended}"),
@@ -694,8 +694,9 @@ def case_ssh_opens_no_browser_without_a_person(root):
     p = subprocess.run(argv, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
     checks.append((c.visits() == n and c.log("went")[-1] == "ubuntu@" + FULL and "telimatic-login" not in p.stderr,
                    "errors go to a program (ansible, cron, VS Code): no browser, not a word, the person's own user\n" + out_of(p)))
-    r = c.run("--verify")
-    checks.append((c.visits() == n, "--verify opens none\n" + out_of(r)))
+    t = Terminal(["bash", c.script, "--verify", "--host", SHORT], dict(c.env, FAKE_CA_USER="jsmith"))
+    t.end()
+    checks.append((c.visits() == n and "5. sign-in" in t.seen, "--verify --host on a terminal opens none\n" + t.seen))
     down = ssh_on_terminal(c, FULL, FAKE_CA_HEALTH_RC="7")
     checks.append((down[:2] == ("ubuntu@" + FULL, 0) and "WARP" in down[2], f"the login server does not answer: it says WARP, own user: {down}"))
     with open(os.path.join(c.home, ".local/bin/telimatic-login")) as f:

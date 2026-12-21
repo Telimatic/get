@@ -197,10 +197,6 @@ ${SSH_CONFIG_END}"
 }
 ssh_config_block
 
-# This script asks ssh for its settings and tries one login: neither may open a browser through the
-# lines above (telimatic-login --auto reads this).
-export TELIMATIC_LOGIN_AUTO=no
-
 # The certificate's name in the key agent (`ssh-add -l`), and the small command for the next one.
 CERT_COMMENT="telimatic-ssh"
 LOGIN_CMD_MARK="# written by telimatic-setup (get.telimatic.com/setup): a new SSH certificate for our servers"
