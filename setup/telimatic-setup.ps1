@@ -965,7 +965,8 @@ function Enable-TelimaticAgent {
 }
 
 # One sign-in: step's words go to the person (without the refusal that names the username) and
-# back to the caller. Returns @{Ok; Text}.
+# back to the caller. Returns @{Ok; Text}, as the last item: a caller that redirects Write-Host (6>&1)
+# gets step's lines before it.
 function Invoke-TelimaticLoginOnce([string]$Exe, [string]$Username) {
     $ErrorActionPreference = 'Continue'
     $a = Get-TelimaticLoginArgs $Username
@@ -1074,7 +1075,7 @@ function Invoke-TelimaticLogin([string]$Exe, [string]$Username, [string]$ServerN
     if (-not $Username) { $Username = Get-TelimaticSshConfigUser $config }
     Write-Host 'Sign-in: a browser opens. Choose your Google account that ends in @telimatic.com.'
     Write-Host '  No password for our servers exists, and you do not need to know your username there.'
-    $r = Invoke-TelimaticLoginOnce $Exe $Username
+    $r = @(Invoke-TelimaticLoginOnce $Exe $Username)[-1]
     if (-not $r.Ok) {
         $told = Get-TelimaticToldUser $r.Text
         if ($told -and $told -cne $Username) {
@@ -1082,7 +1083,7 @@ function Invoke-TelimaticLogin([string]$Exe, [string]$Username, [string]$ServerN
             Write-Host "The login server told us your username: '$told'. The browser opens ONE more time."
             Write-Host 'Choose the same Google account again.'
             $Username = $told
-            $r = Invoke-TelimaticLoginOnce $Exe $Username
+            $r = @(Invoke-TelimaticLoginOnce $Exe $Username)[-1]
         }
     }
     # Read it back: the agent must now hold the certificate, and the certificate says who we are.
