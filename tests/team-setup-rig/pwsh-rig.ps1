@@ -262,7 +262,8 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
             $first = 'ssh login --provisioner google --comment telimatic-ssh'
             Start-LoginCase 'login new'     # a space, as in "C:\Users\John Doe"
             $r = Invoke-RigLogin
-            $logins = @(Get-RigLogins)            Check ($r.Ok -eq $true -and $logins.Count -eq 2 -and $logins[0] -ceq $first -and $logins[1] -ceq "$first --principal jsmith") "with no username: one sign-in with no name, one with the name the CA told: $($logins -join ' | ')`n$($r.Text)"
+            $logins = @(Get-RigLogins)
+            Check ($r.Ok -eq $true -and $logins.Count -eq 2 -and $logins[0] -ceq $first -and $logins[1] -ceq "$first --principal jsmith") "with no username: one sign-in with no name, one with the name the CA told: $($logins -join ' | ')`n$($r.Text)"
             Check ($r.Text -match "Your username on our servers is 'jsmith'" -and $r.Text -match 'Until       : 2030-01-02 00:00:00' -and $r.Text -notmatch 'could not be completed') "it says the username and the end time from the certificate, and shows no error`n$($r.Text)"
             $config = Get-TelimaticSshConfigPath
             $cfgText = [IO.File]::ReadAllText($config)
