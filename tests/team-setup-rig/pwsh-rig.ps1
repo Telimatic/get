@@ -189,7 +189,7 @@ try {
     Check ((Get-TelimaticToldUser 'google signs only the one principal jsmith for this account (step ssh login --principal jsmith).') -ceq 'jsmith') 'the username is read from the refusal'
     Check ((Get-TelimaticToldUser 'this Google account is not on the people list (inventory users).') -ceq '') 'another refusal names no username'
     $cmdText = Get-TelimaticLoginCmdText 'C:\Users\a b\step.exe' 'jsmith'
-    Check ($cmdText -cmatch '"C:\\Users\\a b\\step\.exe" ssh login --provisioner google --comment telimatic-ssh --principal jsmith %\*\r\nif errorlevel 1 exit /b 1\r\n' -and $cmdText.StartsWith("@echo off`r`n")) "telimatic-login.cmd runs the same sign-in`n$cmdText"
+    Check ($cmdText -cmatch '\r\ncall "C:\\Users\\a b\\step\.exe" ssh login --provisioner google --comment telimatic-ssh --principal jsmith %\*\r\nif errorlevel 1 exit /b 1\r\n' -and $cmdText.StartsWith("@echo off`r`n")) "telimatic-login.cmd runs the same sign-in`n$cmdText"
     # The sign-in with a fake step that refuses as the CA's template does, and the REAL ssh, ssh-keygen,
     # ssh-add and ssh-agent. On Windows the agent is the machine's one service, so only CI runs this there.
     $agentPid = ''
@@ -337,11 +337,15 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
     }
 
     # --- our own step copy is used only at the pinned version (a moved pin installs the new one)
-    $fake = Join-Path $tmp 'fake-step'
-    [IO.File]::WriteAllText($fake, "#!/bin/sh`necho 'Smallstep CLI/0.30.0 (fake)'`n")
-    & chmod 755 $fake
+    $fake = Join-Path $tmp 'fake-step.cmd'
+    function Write-RigStep([string]$Version) {
+        $say = "echo Smallstep CLI/$Version"
+        if (Test-TelimaticOnWindows) { [IO.File]::WriteAllText($fake, "@$say`r`n") }
+        else { [IO.File]::WriteAllText($fake, "#!/bin/sh`n$say`n"); & chmod 755 $fake }
+    }
+    Write-RigStep '0.30.0'
     Check (-not (Test-TelimaticPinnedStep $fake)) 'a step that answers 0.30.0 is not the pinned version'
-    [IO.File]::WriteAllText($fake, "#!/bin/sh`necho 'Smallstep CLI/0.31.0 (fake)'`n")
+    Write-RigStep '0.31.0'
     Check (Test-TelimaticPinnedStep $fake) 'a step that answers 0.31.0 is the pinned version'
 
     # --- a root file that differs only in letter case is not "done" (base64 is case-sensitive)

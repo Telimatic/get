@@ -866,7 +866,7 @@ def case_uninstall_step_settings(root):
 
 
 def case_own_step_at_other_version_is_replaced(root):
-    c = Case(root, step=False)
+    c = Case(root, step=False, uname=("Linux", "x86_64"))
     Case.write_exec(os.path.join(c.home, ".local/bin/step"), FAKE_STEP.replace("0.31.0", "0.30.0"))
     r = c.run("--show")
     return [("download step_linux_0.31.0" in r.stdout and "use " + os.path.join(c.home, ".local/bin/step") not in r.stdout,

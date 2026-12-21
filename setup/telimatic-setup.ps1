@@ -859,12 +859,13 @@ function Get-TelimaticLoginCmdText([string]$Exe, [string]$Username) {
     return (@(
         '@echo off'
         $TelimaticLoginCmdMark
-        "`"$Exe`" ca health >nul 2>nul"
+        # `call`: a step that is a .cmd file (a package manager's) would else end this file with it.
+        "call `"$Exe`" ca health >nul 2>nul"
         'if errorlevel 1 ('
         '  echo The login server does not answer. Turn on WARP, then run telimatic-login again.'
         '  exit /b 1'
         ')'
-        "`"$Exe`" $((Get-TelimaticLoginArgs $Username) -join ' ') %*"
+        "call `"$Exe`" $((Get-TelimaticLoginArgs $Username) -join ' ') %*"
         'if errorlevel 1 exit /b 1'
         "ssh-add -l 2>nul | findstr /r /c:$TelimaticCertComment.*-CERT >nul"
         'if errorlevel 1 ('
