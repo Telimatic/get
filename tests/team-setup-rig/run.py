@@ -720,7 +720,7 @@ def case_refused_sign_in_pauses(root):
         with open(clock, "w") as f:
             f.write(str(t))
     at(1000)
-    refused = ssh_on_terminal(c, FULL, FAKE_BROWSER_NO="1")
+    refused = ssh_on_terminal(c, SHORT, FAKE_BROWSER_NO="1")
     at(1059)
     soon = ssh_on_terminal(c, FULL)
     at(1060)
@@ -742,7 +742,8 @@ def case_refused_sign_in_pauses(root):
     c.agent("-D")
     by_step = ssh_on_terminal(c, FULL)
     return [
-        (refused[:2] == ("ubuntu@" + FULL, 1) and "did not work" in refused[2], f"refused: ssh goes on with the person's own user: {refused}"),
+        (refused[:2] == ("ubuntu@" + FULL, 1) and refused[2].count("goes on with your own settings") == 1,
+         f"refused: ssh goes on with the person's own user, and says it once (not again when it reads the file under the full name): {refused}"),
         (soon[:2] == ("ubuntu@" + FULL, 0) and "To try again now: telimatic-login" in soon[2], f"59 seconds later: no browser: {soon}"),
         (later[:2] == ("ubuntu@" + FULL, 1) and "nobody answered" in later[2], f"60 seconds later: one new try, and nobody answers: {later}"),
         (night[:2] == ("ubuntu@" + FULL, 0) and "telimatic-login" in night[2], f"nobody answered the browser: no new one, 90 days later too: {night}"),

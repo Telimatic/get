@@ -1407,7 +1407,6 @@ rm -f "${STATE}/pause"
 CMD
     } > "${TMPDIR_SELF:?}/telimatic-login"
     install -m 0755 "${TMPDIR_SELF:?}/telimatic-login" "${LOGIN_CMD}"
-    rm -f "${HOME:?}/.cache/telimatic-login/pause"
 }
 
 login_cmd_uninstall() {

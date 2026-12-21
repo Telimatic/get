@@ -263,6 +263,7 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
             Start-LoginCase 'login new'     # a space, as in "C:\Users\John Doe"
             $r = Invoke-RigLogin
             $logins = @(Get-RigLogins)
+            if ($logins.Count -ne 2) { Write-Host "DEBUG step said: $((Invoke-TelimaticLoginOnce $exe '').Text)"; Write-Host "DEBUG env: LOCALAPPDATA=$env:LOCALAPPDATA FAKE_LOG_DIR=$env:FAKE_LOG_DIR" }
             Check ($r.Ok -eq $true -and $logins.Count -eq 2 -and $logins[0] -ceq $first -and $logins[1] -ceq "$first --principal jsmith") "with no username: one sign-in with no name, one with the name the CA told: $($logins -join ' | ')`n$($r.Text)"
             Check ($r.Text -match "Your username on our servers is 'jsmith'" -and $r.Text -match 'Until       : 2030-01-02 00:00:00' -and $r.Text -notmatch 'could not be completed') "it says the username and the end time from the certificate, and shows no error`n$($r.Text)"
             $config = Get-TelimaticSshConfigPath
