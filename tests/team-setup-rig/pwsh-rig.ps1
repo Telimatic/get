@@ -237,6 +237,8 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
         function Get-TelimaticKnownHostsPath { return (Join-Path $script:caseDir '.ssh/known_hosts') }
         function Get-TelimaticStepHome { return (Join-Path $script:caseDir 'stephome') }
         function Get-RigLogins { $f = Join-Path $script:caseDir 'logins'; if (Test-Path $f) { return @([IO.File]::ReadAllLines($f)) }; return @() }
+        # 'Continue' in this function only: under 'Stop', 5.1 makes a program's stderr line an error.
+        function Invoke-RigCmd([string]$Path) { $ErrorActionPreference = 'Continue'; return ((& cmd /c $Path 2>&1 | ForEach-Object { "$_" }) -join "`n") }
         # Runs the sign-in: @{ Ok; Text }.
         function Invoke-RigLogin([string]$Server = '') {
             $out = @(Invoke-TelimaticLogin $exe '' $Server 6>&1)
@@ -263,13 +265,13 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
                 Clear-RigAgent
                 Check ((Get-TelimaticSshSetting $config 'host1.telimatic.internal' 'user') -cne 'jsmith') 'ssh -G with no certificate: the username is gone again'
                 $cmd = Get-TelimaticLoginCmdPath
-                $o = (& cmd /c $cmd 2>&1 | ForEach-Object { "$_" }) -join "`n"
+                $o = Invoke-RigCmd $cmd
                 Check ($LASTEXITCODE -eq 0 -and (Get-TelimaticSshSetting $config 'host1.telimatic.internal' 'user') -ceq 'jsmith') "telimatic-login.cmd signs in again`n$o"
                 Clear-RigAgent; $env:FAKE_AGENT_REFUSES = '1'
-                $o = (& cmd /c $cmd 2>&1 | ForEach-Object { "$_" }) -join "`n"
+                $o = Invoke-RigCmd $cmd
                 Check ($LASTEXITCODE -eq 1 -and $o -match 'Sign-in FAILED') "telimatic-login.cmd with no certificate at the end: exit 1`n$o"
                 $env:FAKE_AGENT_REFUSES = ''; $env:FAKE_CA_HEALTH_RC = '1'
-                $o = (& cmd /c $cmd 2>&1 | ForEach-Object { "$_" }) -join "`n"
+                $o = Invoke-RigCmd $cmd
                 Check ($LASTEXITCODE -eq 1 -and $o -match 'WARP') "telimatic-login.cmd with the CA not answering: exit 1, WARP named`n$o"
                 $env:FAKE_CA_HEALTH_RC = '0'
             } else {
@@ -339,9 +341,8 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
     # --- our own step copy is used only at the pinned version (a moved pin installs the new one)
     $fake = Join-Path $tmp 'fake-step.cmd'
     function Write-RigStep([string]$Version) {
-        $say = "echo Smallstep CLI/$Version"
-        if (Test-TelimaticOnWindows) { [IO.File]::WriteAllText($fake, "@$say`r`n") }
-        else { [IO.File]::WriteAllText($fake, "#!/bin/sh`n$say`n"); & chmod 755 $fake }
+        if (Test-TelimaticOnWindows) { [IO.File]::WriteAllText($fake, "@echo Smallstep CLI/$Version (fake)`r`n") }
+        else { [IO.File]::WriteAllText($fake, "#!/bin/sh`necho 'Smallstep CLI/$Version (fake)'`n"); & chmod 755 $fake }
     }
     Write-RigStep '0.30.0'
     Check (-not (Test-TelimaticPinnedStep $fake)) 'a step that answers 0.30.0 is not the pinned version'
