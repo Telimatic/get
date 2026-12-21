@@ -222,7 +222,7 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
         if (Test-TelimaticOnWindows) {
             $exe = Join-Path $fb 'step.cmd'
             # The end time of a certificate is the real step's answer (CI installs it first: RIG_REAL_STEP).
-            [IO.File]::WriteAllText($exe, "@if `"%~2`"==`"needs-renewal`" goto real`r`n@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0fake-step.ps1`" %*`r`n@exit /b`r`n:real`r`n@`"%RIG_REAL_STEP%`" %*`r`n")
+            [IO.File]::WriteAllText($exe, "@if `"%~2`"==`"needs-renewal`" goto real`r`n@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0fake-step.ps1`" %*`r`n@exit /b %ERRORLEVEL%`r`n:real`r`n@`"%RIG_REAL_STEP%`" %*`r`n")
         } else {
             $exe = Join-Path $fb 'step'
             [IO.File]::WriteAllText($exe, "#!/bin/sh`nexec pwsh -NoProfile -File '$fb/fake-step.ps1' `"`$@`"`n")
