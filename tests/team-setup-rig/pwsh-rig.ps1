@@ -174,12 +174,15 @@ try {
     [IO.File]::WriteAllText($sc, "Host a`n    User al`n")
     [void](Install-TelimaticSshConfig $sc 'jsmith')
     $held = 'exec "ssh-add -l 2>nul | findstr /r /c:telimatic-ssh.*-CERT"'
-    $withUser = $block.Replace("`nHost *`n", "`nMatch host *.telimatic.internal $held`n    User jsmith`nMatch host *.telimatic.internal user jsmith $held`n    IdentitiesOnly no`nHost *`n")
-    $plain = $block.Replace("`nHost *`n", "`n    User jsmith`n    IdentitiesOnly no`nHost *`n")
+    $short = "Host *.oci *.aws`n    HostName %h.telimatic.internal`n    StrictHostKeyChecking yes`n"
+    $withUser = $block.Replace("`nHost *`n", "`n${short}Match host *.telimatic.internal $held`n    User jsmith`nMatch host *.telimatic.internal user jsmith $held`n    IdentitiesOnly no`nHost *`n")
+    $plain = $block.Replace("`nHost *`n", "`n    User jsmith`n    IdentitiesOnly no`n$short    User jsmith`n    IdentitiesOnly no`nHost *`n")
     Check ([IO.File]::ReadAllText($sc) -ceq ($withUser + "Host a`n    User al`n")) "the username goes into the block`n$([IO.File]::ReadAllText($sc))"
     Check ((Install-TelimaticSshConfig $sc) -eq 'done' -and (Get-TelimaticSshConfigUser $sc) -ceq 'jsmith') 'a later run with no name keeps it'
     [void](Install-TelimaticSshConfig $sc 'kim')
     Check ([IO.File]::ReadAllText($sc) -ceq ($withUser.Replace('jsmith', 'kim') + "Host a`n    User al`n")) 'another name replaces it, once'
+    [void](Install-TelimaticSshConfig $sc 'jsmith' $false ' !db1.x.oci')
+    Check ([IO.File]::ReadAllText($sc).Contains("Host *.oci *.aws !db1.x.oci`n") -and (Install-TelimaticSshConfig $sc) -eq 'done') 'a short name of the person is left out, and a later run keeps that'
     [void](Install-TelimaticSshConfig $sc 'jsmith' $true)
     Check ([IO.File]::ReadAllText($sc) -ceq ($plain + "Host a`n    User al`n") -and (Install-TelimaticSshConfig $sc) -eq 'done') 'the plain form has no Match line, and a later run keeps it'
     Uninstall-TelimaticSshConfig $sc
@@ -259,8 +262,10 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
             $config = Get-TelimaticSshConfigPath
             $cfgText = [IO.File]::ReadAllText($config)
             Check ((Get-TelimaticSshSetting $config 'host1.telimatic.internal' 'user') -ceq 'jsmith' -and (Test-TelimaticLoginCmdOurs (Get-TelimaticLoginCmdPath))) "ssh -G: the username for our servers; telimatic-login.cmd is there`n$cfgText"
+            Check ((Get-TelimaticSshSetting $config 'web1.example.oci' 'hostname') -ceq 'web1.example.oci.telimatic.internal' -and (Get-TelimaticSshSetting $config 'web1.example.oci' 'stricthostkeychecking') -ceq 'true') 'ssh -G for a short name: the full name, strict host keys'
             Check (((& ssh-add -l 2>$null) -join ' ') -notmatch 'telimatic-setup-test') 'the throw-away key of the agent test is out again'
             if (Test-TelimaticOnWindows) {
+                Check ((Get-TelimaticSshSetting $config 'web1.example.oci' 'user') -ceq 'jsmith') 'ssh -G for a short name: the username'
                 Check ($cfgText.Contains($TelimaticSshHeld)) "Windows ssh runs the Match exec line, so the block has it`n$cfgText"
                 Clear-RigAgent
                 Check ((Get-TelimaticSshSetting $config 'host1.telimatic.internal' 'user') -cne 'jsmith') 'ssh -G with no certificate: the username is gone again'
@@ -287,10 +292,11 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
             Start-LoginCase 'login-own-user'
             $more = Join-Path $caseDir '.ssh/more'
             [IO.File]::WriteAllText($more, "Host web*.example.telimatic.internal`n    User admin`n")
-            $own = "Include `"$($more.Replace('\', '/'))`"`nMatch host *.east.telimatic.internal`n    User ubuntu`n"
+            $own = "Include `"$($more.Replace('\', '/'))`"`nMatch host *.east.telimatic.internal`n    User ubuntu`nHost db1.example.oci`n    HostName 192.0.2.7`n"
             [IO.File]::WriteAllText((Get-TelimaticSshConfigPath), $own)
             $r = Invoke-RigLogin
             Check ($r.Ok -eq $true -and [IO.File]::ReadAllText((Get-TelimaticSshConfigPath)).EndsWith($own) -and $r.Text -match 'logs in to our servers as (ubuntu admin|admin ubuntu)' -and $r.Text -match 'For the old one, write (ubuntu|admin)@') "own usernames in a Match block and in an included file are named in words`n$($r.Text)"
+            Check ((Get-TelimaticSshSetting (Get-TelimaticSshConfigPath) 'db1.example.oci' 'hostname') -ceq '192.0.2.7') 'a short name of the person''s own keeps its HostName'
 
             foreach ($c in @{ Says = 'The request could not be completed: this Google account is not on the people list (inventory users).'; Want = 'has no login on our servers' },
                            @{ Says = 'something else'; Want = 'Did the browser open' }, @{ Refuses = '1'; Want = 'did not take the certificate' }) {

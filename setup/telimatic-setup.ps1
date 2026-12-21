@@ -147,12 +147,17 @@ $TelimaticSshConfigBlock = @(
     'Host *'
     '# <<< telimatic-setup <<<'
 )
-# After a sign-in that worked, a "Match" part goes in before "Host *" (Get-TelimaticSshConfigBlock): your
+# After a sign-in that worked, more lines go in before "Host *" (Get-TelimaticSshConfigBlock). First the
+# short names: `ssh web1.oci` for web1.oci.telimatic.internal (a short name for which your own config
+# sets another HostName is left out, "!name"). Then a "Match" part: your
 # username, and IdentitiesOnly no, so that a config with "IdentitiesOnly yes" does not hide the
 # certificate. ssh runs the `exec` command at each connection to one of our names, so the part holds
-# only while our certificate is in the agent, and without one your own settings hold. Two things differ
-# from telimatic-setup.sh: no IdentityAgent line (on Windows ssh finds the agent by its named pipe), and
-# the Windows agent keeps a certificate after its 16 hours, until the next telimatic-login takes it out.
+# only while our certificate is in the agent, and without one your own settings hold. Three things differ
+# from telimatic-setup.sh. No IdentityAgent line: on Windows ssh finds the agent by its named pipe. The
+# Windows agent keeps a certificate after its 16 hours, until the next telimatic-login takes it out. And
+# ssh does not open the browser by itself: on Windows this script has no safe way to tell a person at a
+# terminal from a program, so after 16 hours you run telimatic-login.
+$TelimaticSshShort = 'Host *.oci *.aws'
 $TelimaticSshHeld = 'exec "ssh-add -l 2>nul | findstr /r /c:telimatic-ssh.*-CERT"'
 # The certificate's name in the key agent, and the mark in telimatic-login.cmd.
 $TelimaticCertComment = 'telimatic-ssh'
@@ -656,24 +661,36 @@ function Get-TelimaticSshConfigUser([string]$Path) {
 
 # The block for a username, or the plain one. $Plain: with no Match line, for an ssh that does not
 # run `exec`; then the username holds with or without a certificate.
-function Get-TelimaticSshConfigBlock([string]$Username, [bool]$Plain = $false) {
+function Get-TelimaticSshConfigBlock([string]$Username, [bool]$Plain = $false, [string]$LeftOut = '') {
     if (-not $Username) { return $TelimaticSshConfigBlock }
     if ($Plain) { $mine = @("    User $Username", '    IdentitiesOnly no') }
     else {
         $mine = @("Match host *.telimatic.internal $TelimaticSshHeld", "    User $Username",
                   "Match host *.telimatic.internal user $Username $TelimaticSshHeld", '    IdentitiesOnly no')
     }
+    $short = @("$TelimaticSshShort$LeftOut", '    HostName %h.telimatic.internal', '    StrictHostKeyChecking yes')
+    # The plain form's lines come first: they belong to the block's "Host *.telimatic.internal".
+    if ($Plain) { $mine = $mine + $short + $mine } else { $mine = $short + $mine }
     return @($TelimaticSshConfigBlock[0..2]) + $mine + @($TelimaticSshConfigBlock[3..4])
+}
+
+# The short names left out in our block of the file (" !name !name"), or ''.
+function Get-TelimaticSshConfigLeftOut([string]$Path) {
+    foreach ($l in @(Get-TelimaticSshConfigLines $Path)) {
+        if ($l -ceq $TelimaticSshConfigBlock[-1]) { break }
+        if ($l.StartsWith($TelimaticSshShort)) { return $l.Substring($TelimaticSshShort.Length) }
+    }
+    return ''
 }
 
 # "Done" means the file STARTS with the block: a block further down would lose. With no $Username,
 # the block that an earlier run wrote stays, in either form.
-function Test-TelimaticSshConfigDone([string]$Path, [string]$Username = '', [bool]$Plain = $false) {
+function Test-TelimaticSshConfigDone([string]$Path, [string]$Username = '', [bool]$Plain = $false, [string]$LeftOut = '') {
     $lines = @(Get-TelimaticSshConfigLines $Path)
     $forms = @($Plain)
-    if (-not $Username) { $Username = Get-TelimaticSshConfigUser $Path; $forms = @($false, $true) }
+    if (-not $Username) { $Username = Get-TelimaticSshConfigUser $Path; $LeftOut = Get-TelimaticSshConfigLeftOut $Path; $forms = @($false, $true) }
     foreach ($form in $forms) {
-        $block = Get-TelimaticSshConfigBlock $Username $form
+        $block = Get-TelimaticSshConfigBlock $Username $form $LeftOut
         if ($lines.Count -ge $block.Count -and (@($lines[0..($block.Count - 1)]) -join "`n") -ceq ($block -join "`n")) { return $true }
     }
     return $false
@@ -715,18 +732,18 @@ function Write-TelimaticSshConfig([string]$Path, $Lines) {
 }
 
 # Returns 'done' or 'written'.
-function Install-TelimaticSshConfig([string]$Path, [string]$Username = '', [bool]$Plain = $false) {
+function Install-TelimaticSshConfig([string]$Path, [string]$Username = '', [bool]$Plain = $false, [string]$LeftOut = '') {
     Assert-TelimaticNoStaleCopy $Path
-    if (Test-TelimaticSshConfigDone $Path $Username $Plain) {
+    if (Test-TelimaticSshConfigDone $Path $Username $Plain $LeftOut) {
         if (-not $Username) { Write-Host "SSH config: the strict host-key block is already at the top of $Path, nothing to do." }
         return 'done'
     }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
     $name = $Username
-    if (-not $name) { $name = Get-TelimaticSshConfigUser $Path }
+    if (-not $name) { $name = Get-TelimaticSshConfigUser $Path; $LeftOut = Get-TelimaticSshConfigLeftOut $Path }
     $others = Get-TelimaticSshConfigOthers $Path
-    Write-TelimaticSshConfig $Path (@(Get-TelimaticSshConfigBlock $name $Plain) + @($others))
-    if (-not (Test-TelimaticSshConfigDone $Path $Username $Plain)) {
+    Write-TelimaticSshConfig $Path (@(Get-TelimaticSshConfigBlock $name $Plain $LeftOut) + @($others))
+    if (-not (Test-TelimaticSshConfigDone $Path $Username $Plain $LeftOut)) {
         Stop-TelimaticSetup "the strict host-key block is not at the top of $Path after it was written."
     }
     if (-not $Username) { Write-Host "SSH config: added the strict host-key block at the top of $Path (*.telimatic.internal only)." }
@@ -741,12 +758,13 @@ function Get-TelimaticSshSetting([string]$Path, [string]$Name, [string]$Key) {
     return ''
 }
 
-# The usernames that the person's OWN config (without our block) sets for our names. ssh itself
+# What the person's OWN config (without our block) says for our names: @{ Users; LeftOut }, the
+# usernames, and the short names that it sends to another HostName, as " !name !name". ssh itself
 # answers: with -v it names each file it reads (so an Include counts), and -G connects nowhere. The
 # names: every Host and Match host pattern of those files, and known_hosts.
-function Get-TelimaticOwnSshUsers([string]$Path) {
+function Get-TelimaticOwnSshSettings([string]$Path) {
     $ErrorActionPreference = 'Continue'
-    if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) { return @() }
+    if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) { return @{ Users = @(); LeftOut = '' } }
     $lines = Get-TelimaticSshConfigOthers $Path   # no @() here: it would wrap the array in another one
     $lines = @($lines)
     $own = [IO.Path]::GetTempFileName(); $none = [IO.Path]::GetTempFileName()
@@ -761,16 +779,23 @@ function Get-TelimaticOwnSshUsers([string]$Path) {
         foreach ($l in @(Get-TelimaticKnownHostsLines (Get-TelimaticKnownHostsPath))) { if ($l -notmatch '^[@#|]') { $words += @((($l -split '\s+')[0]) -split ',') } }
         $names = @($words | ForEach-Object { $_ -replace '^\[(.*)\]:\d+$', '$1' -replace '[*?]', 'x' } | Where-Object { $_ -match '^[A-Za-z0-9.-]+\.telimatic\.internal$' } | Select-Object -Unique -First 100)
         $default = Get-TelimaticSshSetting $none 'host.telimatic.internal' 'user'
-        return @($names | ForEach-Object { Get-TelimaticSshSetting $own $_ 'user' } | Where-Object { $_ -and $_ -cne $default } | Select-Object -Unique)
+        $users = @($names | ForEach-Object { Get-TelimaticSshSetting $own $_ 'user' } | Where-Object { $_ -and $_ -cne $default } | Select-Object -Unique)
+        $leftOut = ''
+        foreach ($p in @($words | Where-Object { $_ -match '^[A-Za-z0-9.*?-]+\.(oci|aws)$' } | Select-Object -Unique -First 100)) {
+            $n = $p -replace '[*?]', 'x'
+            $to = Get-TelimaticSshSetting $own $n 'hostname'
+            if ($to -and $to -ine $n -and $to -ine "$n.telimatic.internal") { $leftOut += " !$p" }
+        }
+        return @{ Users = $users; LeftOut = $leftOut }
     } finally { Remove-Item -LiteralPath $own, $none -Force }
 }
 
 # After the sign-in: the lines that hold while the certificate is there. ssh is asked whether it
 # follows them; an ssh that does not run `exec` gets the plain form. Returns $true for the Match form.
-function Install-TelimaticSignedInConfig([string]$Path, [string]$Username) {
-    [void](Install-TelimaticSshConfig $Path $Username)
+function Install-TelimaticSignedInConfig([string]$Path, [string]$Username, [string]$LeftOut = '') {
+    [void](Install-TelimaticSshConfig $Path $Username $false $LeftOut)
     if ((Get-TelimaticSshSetting $Path 'host.telimatic.internal' 'user') -ceq $Username) { return $true }
-    [void](Install-TelimaticSshConfig $Path $Username $true)
+    [void](Install-TelimaticSshConfig $Path $Username $true $LeftOut)
     return $false
 }
 
@@ -1048,8 +1073,9 @@ function Invoke-TelimaticLogin([string]$Exe, [string]$Username, [string]$ServerN
         Write-TelimaticLoginFailed $r.Text
         return $false
     }
-    $own = @(Get-TelimaticOwnSshUsers $config | Where-Object { $_ -cne $cert.User })
-    $matchForm = Install-TelimaticSignedInConfig $config $cert.User
+    $settings = Get-TelimaticOwnSshSettings $config
+    $own = @($settings.Users | Where-Object { $_ -cne $cert.User })
+    $matchForm = Install-TelimaticSignedInConfig $config $cert.User $settings.LeftOut
     Install-TelimaticLoginCmd $Exe $cert.User
     $next = Get-TelimaticLoginCmdPath
     if (Test-TelimaticPathHas $env:Path (Split-Path -Parent $next)) { $next = 'telimatic-login' }
@@ -1057,7 +1083,8 @@ function Invoke-TelimaticLogin([string]$Exe, [string]$Username, [string]$ServerN
     Write-Host "DONE. You are signed in. Your username on our servers is '$($cert.User)'."
     $shown = '<server>'
     if ($ServerName) { $shown = $ServerName -replace '\.telimatic\.internal$', '' }
-    Write-Host "  Log in      : ssh $shown.telimatic.internal"
+    if ($shown -match '\.(oci|aws)$') { Write-Host "  Log in      : ssh $shown" } else { Write-Host "  Log in      : ssh $shown.telimatic.internal" }
+    Write-Host '                The short name works too, without .telimatic.internal: ssh <name>.oci, ssh <name>.aws'
     Write-Host '  Also for    : scp, git over ssh, VS Code Remote-SSH, and a jump:'
     Write-Host '                ssh -J <server>.telimatic.internal <server>.telimatic.internal'
     if ($own.Count -gt 0) {

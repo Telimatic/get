@@ -99,13 +99,17 @@ case "$1" in
              case "$1" in --principal) want="$2"; shift ;; --comment) comment="$2"; shift ;; --force) force=1 ;; esac
              shift
            done
-           if [ -z "$force" ] && ssh-add -l 2>/dev/null | grep -q " $comment (.*-CERT)"; then
+           if [ -z "$force$FAKE_OLD_ENDED" ] && ssh-add -l 2>/dev/null | grep -q " $comment (.*-CERT)"; then
              echo "The key is already present in the SSH agent."; exit 0
            fi
+           # As step does: an ended certificate goes out of the agent.
+           [ -z "${FAKE_OLD_ENDED:-}" ] || ssh-add -q -D 2>/dev/null
            # The browser: the address first, then step waits for the person.
            echo x >> "$FAKE_LOG_DIR/step-visits"
            echo "Your default web browser has been opened to visit:" >&2; echo "https://google.example/auth" >&2
            if [ -n "${FAKE_BROWSER_FIFO:-}" ]; then read -r _ < "$FAKE_BROWSER_FIFO"; fi
+           [ -z "${FAKE_BROWSER_CLOCK:-}" ] || echo "$FAKE_BROWSER_CLOCK" > "$FAKE_LOG_DIR/clock"
+           [ -z "${FAKE_BROWSER_NO:-}" ] || { echo "oauth: no answer" >&2; exit 1; }
            if [ "$want" != "$me" ]; then
              echo "The request could not be completed: google signs only the one principal $me for this account (step ssh login --principal $me)." >&2
              echo "Re-run with STEPDEBUG=1 for more info." >&2
@@ -117,10 +121,16 @@ case "$1" in
            k="$FAKE_LOG_DIR/key"
            rm -f "$k" "$k.pub" "$k-cert.pub"
            ssh-keygen -q -t ecdsa -N '' -C "$comment" -f "$k" &&
-             ssh-keygen -q -s "$k" -I "$me@example.org" -n "${FAKE_CERT_NAME:-$me}" -V 20300101080000:20300102000000 "$k.pub" || exit 98
+             ssh-keygen -q -s "$k" -I "$me@example.org" -n "${FAKE_CERT_NAME:-$me}" -V "${FAKE_CERT_TIME:-20300101080000:20300102000000}" "$k.pub" || exit 98
            { ssh-add -q -C "$k" 2>/dev/null || ssh-add -q "$k" 2>/dev/null; } || exit 97 ;;   # -C: the certificate only, as step
   *)       echo "fake step: unexpected: $*" >&2; exit 99 ;;
 esac
+"""
+
+# The clock of the pause between two sign-ins: `date +%s` reads the file "clock" when there is one.
+FAKE_DATE = r"""#!/bin/sh
+[ "$1" = "+%s" ] && [ -f "$FAKE_LOG_DIR/clock" ] && exec cat "$FAKE_LOG_DIR/clock"
+PATH="/usr/bin:/bin" exec date "$@"
 """
 
 # An agent that takes no certificate and no key, as 1Password's: ssh-add says so, and lists nothing.
@@ -139,6 +149,7 @@ while [ "$#" -gt 1 ]; do
   shift
 done
 printf '%s\n' "$1" >> "$FAKE_LOG_DIR/curl-urls"
+case "$1" in */health) exit "${FAKE_CA_HEALTH_RC:-0}" ;; esac
 cp "$FAKE_CURL_BODY" "$out"
 """
 
@@ -230,6 +241,7 @@ class Case:
             os.makedirs(d)
         fakes = {"sysctl": FAKE_SYSCTL, "id": FAKE_ID, "sudo": FAKE_SUDO,
                  "security": FAKE_SECURITY, "ssh": FAKE_SSH}
+        fakes["date"] = FAKE_DATE
         if step:
             fakes["step"] = FAKE_STEP
         if curl:
@@ -430,10 +442,11 @@ def case_step_writes_settings_and_signs_in(root):
 def case_outside_person_uses_google_outside(root):
     c = Case(root)
     r = c.run("--step", "--user", "ext-jdoe", FAKE_CA_USER="ext-jdoe")
-    helper = c.read(".local/bin/telimatic-login").decode()
-    return [(r.returncode == 0 and c.logins() == ["ssh login --provisioner google-outside --comment telimatic-ssh --principal ext-jdoe"],
-             f"an ext- username signs in through google-outside, once: {c.logins()}\n" + out_of(r)),
-            ("--provisioner google-outside --principal ext-jdoe" in helper, "telimatic-login does the same\n" + helper)]
+    c.agent("-D")
+    subprocess.run([os.path.join(c.home, ".local/bin/telimatic-login")], env=dict(c.env, FAKE_CA_USER="ext-jdoe"), capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+    return [(r.returncode == 0 and c.logins()[:1] == ["ssh login --provisioner google-outside --comment telimatic-ssh --principal ext-jdoe"],
+             f"an ext- username signs in through google-outside: {c.logins()}\n" + out_of(r)),
+            (c.logins()[1:] == ["ssh login --provisioner google-outside --principal ext-jdoe --comment telimatic-ssh"], f"telimatic-login does the same: {c.logins()}")]
 
 
 def case_wrong_username_is_corrected(root):
@@ -555,32 +568,209 @@ def case_address_is_shown_while_step_waits(root):
     c = Case(root)
     fifo = os.path.join(root, "browser")
     os.mkfifo(fifo)
-    pid, tty = pty.fork()
-    if pid == 0:
-        os.execvpe("bash", ["bash", c.script, "--step", "--user", "sam"], dict(c.env, FAKE_BROWSER_FIFO=fifo))
-    seen, sent, answered, end = b"", False, False, time.monotonic() + 120
-    while time.monotonic() < end:
-        if not select.select([tty], [], [], 1)[0]:
-            continue
-        try:
-            data = os.read(tty, 4096)
-        except OSError:      # Linux: the other side is closed
-            break
-        if not data:
-            break
-        seen += data
-        if not sent and b"Press Enter" in seen:
-            sent = True
-            os.write(tty, b"\n")
-        if not answered and b"https://google.example/auth" in seen:
-            answered = True
-            with open(fifo, "w") as f:
-                f.write("done\n")
-    if not answered:
-        os.kill(pid, signal.SIGKILL)
-    rc = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-    return [(sent and answered and rc == 0 and b"DONE. You are signed in" in seen,
-             f"the address is shown before step ends, then DONE (exit {rc})\n" + seen.decode(errors="replace"))]
+    t = Terminal(["bash", c.script, "--step", "--user", "sam"], dict(c.env, FAKE_BROWSER_FIFO=fifo))
+    asked = t.read_until("Press Enter")
+    t.type("\n")
+    shown = t.read_until("https://google.example/auth")
+    if shown:
+        answer_browser(fifo)
+    rc = t.end()
+    return [(asked and shown and rc == 0 and "DONE. You are signed in" in t.seen,
+             f"the address is shown before step ends, then DONE (exit {rc})\n" + t.seen)]
+
+
+def answer_browser(fifo):
+    with open(fifo, "w") as f:      # opens when step reads it
+        f.write("done\n")
+
+
+class Terminal:
+    """A program on a terminal of its own, as a person runs it. Each wait has one deadline."""
+    def __init__(self, argv, env):
+        self.seen, self.closed = "", False
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            try:
+                os.execvpe(argv[0], argv, env)
+            finally:
+                os._exit(127)
+
+    def type(self, text):
+        os.write(self.fd, text.encode())
+
+    def read_until(self, text, seconds=120):
+        """Reads until TEXT was shown (True), or the program closed the terminal or time is up (False)."""
+        end = time.monotonic() + seconds
+        while text is None or text not in self.seen:
+            if time.monotonic() > end:
+                return False
+            if not select.select([self.fd], [], [], 1)[0]:
+                continue
+            try:
+                data = os.read(self.fd, 4096)
+            except OSError:      # Linux: the other side is closed
+                data = b""
+            if not data:
+                self.closed = True
+                return False
+            self.seen += data.decode(errors="replace")
+        return True
+
+    def end(self):
+        self.read_until(None)
+        if not self.closed:
+            os.kill(self.pid, signal.SIGKILL)
+        os.close(self.fd)
+        return os.waitstatus_to_exitcode(os.waitpid(self.pid, 0)[1])
+
+
+def signed_in_case(root, own=None, uname=None):
+    """A person who signed in yesterday: the lines are in the ssh config, the certificate is gone."""
+    c = Case(root, uname=uname)
+    if own:
+        write_home(c, ".ssh/config", own)
+    c.first = c.run("--step", FAKE_CA_USER="jsmith")
+    c.agent("-D")
+    c.write_exec(os.path.join(c.bin, "went"), '#!/bin/sh\necho "$1@$2" >> "$FAKE_LOG_DIR/went"\nexit 1\n')
+    c.begin = c.visits()
+    return c
+
+
+def real_ssh(c, *args, **env):
+    """The argv and env of the REAL ssh with the case's config. It connects nowhere: its ProxyCommand
+    writes the user and the host that ssh decided on, and ends."""
+    argv = [REAL_SSH, "-F", os.path.join(c.home, ".ssh/config"), "-o", "ProxyCommand=" + os.path.join(c.bin, "went") + " %r %h", *args]
+    e = dict(c.env, SHELL="/bin/sh", FAKE_CA_USER="jsmith", **env)
+    e.pop("SSH_CONNECTION", None) if "SSH_CONNECTION" not in env else None
+    return argv, e
+
+
+def ssh_on_terminal(c, *args, **env):
+    """What a person sees who types ssh ARGS: (user@host that ssh went to, browsers opened, the screen)."""
+    n = c.visits()
+    t = Terminal(*real_ssh(c, *args, **env))
+    t.end()
+    return (c.log("went") or [""])[-1], c.visits() - n, t.seen
+
+
+SHORT, FULL = "web1.example.oci", "web1.example.oci.telimatic.internal"
+
+
+def case_ssh_signs_in_by_itself(root):
+    """With no valid certificate, ssh in a terminal opens the browser once, also for a short name."""
+    c = signed_in_case(root)
+    first = ssh_on_terminal(c, SHORT)
+    second = ssh_on_terminal(c, SHORT)
+    aws = ssh_on_terminal(c, "web1.example.aws")
+    strict = ssh_config_of(c, SHORT)
+    c.agent("-D")
+    other = ssh_on_terminal(c, "other.example.org")
+    # An agent can keep a certificate that has ended.
+    subprocess.run([os.path.join(c.bin, "step"), "ssh", "login", "--principal", "jsmith", "--comment", "telimatic-ssh"],
+                   env=dict(c.env, FAKE_CA_USER="jsmith", FAKE_CERT_TIME="20200101080000:20200102000000"), check=True, capture_output=True, timeout=120)
+    ended = ssh_on_terminal(c, FULL, FAKE_OLD_ENDED="1")
+    return [
+        (first[:2] == ("jsmith@" + FULL, 1) and "https://google.example/auth" in first[2], f"a short name with no certificate: one browser, then our username and the full name: {first}"),
+        (second[:2] == ("jsmith@" + FULL, 0) and "telimatic-login" not in second[2], f"the next ssh opens none and says nothing: {second}"),
+        (aws[:2] == ("jsmith@web1.example.aws.telimatic.internal", 0), f"the other short form: {aws}"),
+        ((strict["hostname"], strict["stricthostkeychecking"], strict["identityagent"]) == (FULL, "true", "SSH_AUTH_SOCK"),
+         f"ssh -G for a short name: strict host keys and the agent with the certificate: {strict['stricthostkeychecking']}"),
+        (other[1] == 0 and other[0].endswith("@other.example.org") and not other[0].startswith("jsmith@"), f"another host: no browser, no change: {other}"),
+        (ended[:2] == ("jsmith@" + FULL, 1), f"a certificate that has ended but is still in the agent counts as none: {ended}"),
+    ]
+
+
+def case_ssh_opens_no_browser_without_a_person(root):
+    c = signed_in_case(root, "Host *.telimatic.internal\n    User ubuntu\n")
+    checks = []
+    for name, args, env in [("BatchMode", ("-o", "BatchMode=yes", FULL), {}), ("-oBatchMode", ("-oBatchMode=yes", FULL), {}), ("-G", ("-G", FULL), {}), ("-vG", ("-vG", FULL), {}),
+                            ("another username typed", ("admin@" + FULL,), {}), ("a session on another computer", (FULL,), {"SSH_CONNECTION": "192.0.2.1 1 192.0.2.2 22"}),
+                            ("TELIMATIC_LOGIN_AUTO=no", (FULL,), {"TELIMATIC_LOGIN_AUTO": "no"}), ("GIT_TERMINAL_PROMPT=0", (FULL,), {"GIT_TERMINAL_PROMPT": "0"})]:
+        went, visits, screen = ssh_on_terminal(c, *args, **env)
+        want = "" if "G" in name[:3] and name.startswith("-") else ("admin@" if "typed" in name else "ubuntu@") + FULL
+        checks.append((visits == 0 and (went == want or not want), f"{name}: no browser, the person's own user: {(went, visits, screen)}"))
+    argv, env = real_ssh(c, FULL)
+    n = c.visits()
+    p = subprocess.run(argv, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+    checks.append((c.visits() == n and c.log("went")[-1] == "ubuntu@" + FULL and "telimatic-login" not in p.stderr,
+                   "errors go to a program (ansible, cron, VS Code): no browser, not a word, the person's own user\n" + out_of(p)))
+    r = c.run("--verify")
+    checks.append((c.visits() == n, "--verify opens none\n" + out_of(r)))
+    down = ssh_on_terminal(c, FULL, FAKE_CA_HEALTH_RC="7")
+    checks.append((down[:2] == ("ubuntu@" + FULL, 0) and "WARP" in down[2], f"the login server does not answer: it says WARP, own user: {down}"))
+    with open(os.path.join(c.home, ".local/bin/telimatic-login")) as f:
+        checks.append(("--max-time 2 " in f.read(), "the question to the login server has a limit of 2 seconds"))
+    os.remove(os.path.join(c.home, ".local/bin/telimatic-login"))
+    gone = ssh_on_terminal(c, FULL)
+    checks.append((gone[:2] == ("ubuntu@" + FULL, 0) and "not found" not in gone[2], f"telimatic-login deleted by hand: ssh works as before: {gone}"))
+    return checks
+
+
+def case_refused_sign_in_pauses(root):
+    """A sign-in that did not work leaves the person's own user, and the next ones do not ask at once."""
+    c = signed_in_case(root, "Host *.telimatic.internal\n    User ubuntu\n")
+    clock = os.path.join(c.logs, "clock")
+
+    def at(t):
+        with open(clock, "w") as f:
+            f.write(str(t))
+    at(1000)
+    refused = ssh_on_terminal(c, FULL, FAKE_BROWSER_NO="1")
+    at(1059)
+    soon = ssh_on_terminal(c, FULL)
+    at(1060)
+    later = ssh_on_terminal(c, FULL, FAKE_BROWSER_NO="1", FAKE_BROWSER_CLOCK="1180")    # nobody answered for 2 minutes
+    at(1180 + 3599)
+    night = ssh_on_terminal(c, FULL)
+    p = subprocess.run([os.path.join(c.home, ".local/bin/telimatic-login")], env=dict(c.env, FAKE_CA_USER="jsmith"), capture_output=True,
+                       text=True, stdin=subprocess.DEVNULL, timeout=120)
+    c.agent("-D")
+    after = ssh_on_terminal(c, FULL)
+    return [
+        (refused[:2] == ("ubuntu@" + FULL, 1) and "did not work" in refused[2], f"refused: ssh goes on with the person's own user: {refused}"),
+        (soon[:2] == ("ubuntu@" + FULL, 0) and "To try again now: telimatic-login" in soon[2], f"59 seconds later: no browser: {soon}"),
+        (later[:2] == ("ubuntu@" + FULL, 1), f"60 seconds later: one new try: {later}"),
+        (night[:2] == ("ubuntu@" + FULL, 0), f"nobody answered the browser: no new one for an hour: {night}"),
+        (p.returncode == 0 and after[:2] == ("jsmith@" + FULL, 1), f"telimatic-login by hand ends the pause: {after}\n" + out_of(p)),
+    ]
+
+
+def case_two_ssh_share_one_sign_in(root):
+    c = signed_in_case(root)
+    fifo = os.path.join(root, "browser")
+    os.mkfifo(fifo)
+    a = Terminal(*real_ssh(c, SHORT, FAKE_BROWSER_FIFO=fifo))
+    shown = a.read_until("https://google.example/auth")
+    b = Terminal(*real_ssh(c, FULL, FAKE_BROWSER_FIFO=fifo))
+    waits = b.read_until("another ssh is signing in")
+    if shown:
+        answer_browser(fifo)
+    a.end()
+    b.end()
+    went, visits = c.log("went"), c.visits() - c.begin
+    # A lock that a killed ssh left: its process is gone.
+    c.agent("-D")
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    write_home(c, ".cache/telimatic-login/lock/pid", f"{dead.pid}\n")
+    left = ssh_on_terminal(c, FULL)
+    return [
+        (shown and waits and went == ["jsmith@" + FULL] * 2 and visits == 1, f"two at once: one browser, both log in: {went} {visits}\n{a.seen}\n{b.seen}"),
+        (left[:2] == ("jsmith@" + FULL, 1), f"a lock with a dead process does not hold ssh back: {left}"),
+        (not os.path.exists(os.path.join(c.home, ".cache/telimatic-login/lock")), "the lock is gone at the end"),
+    ]
+
+
+def case_own_short_names_stay(root):
+    own = "Host db1.example.oci\n    HostName 192.0.2.7\n    User ubuntu\nHost *.lab.aws\n    HostName lab.example.org\n"
+    c = signed_in_case(root, own)
+    names = {n: ssh_config_of(c, n)["hostname"] for n in ("db1.example.oci", "x.lab.aws", SHORT)}
+    text = c.read(".ssh/config")
+    again = c.run("--step", "--no-login")
+    return [
+        (names == {"db1.example.oci": "192.0.2.7", "x.lab.aws": "lab.example.org", SHORT: FULL}, f"a short name of the person's own keeps its HostName: {names}"),
+        (again.returncode == 0 and c.read(".ssh/config") == text and "nothing to do" in again.stdout, "a later run without a sign-in keeps the lines\n" + out_of(again)),
+    ]
 
 
 def case_step_too_old(root):
@@ -650,9 +840,12 @@ def case_login_command_not_ours(root):
     c = Case(root)
     path = write_home(c, ".local/bin/telimatic-login", "#!/bin/sh\necho mine\n", 0o755)
     r1 = c.run("--step", "--user", "sam")
+    before = c.read(".ssh/config").decode()
     r2 = c.run("--uninstall")
     return [(r1.returncode == 0 and "is not ours" in r1.stdout and os.path.exists(path) and c.read(".local/bin/telimatic-login") == b"#!/bin/sh\necho mine\n",
-             "a telimatic-login that is not ours is never changed or removed\n" + out_of(r1) + out_of(r2))]
+             "a telimatic-login that is not ours is never changed or removed\n" + out_of(r1) + out_of(r2)),
+            ("ssh sam@<server>.telimatic.internal" in r1.stdout and "Match" not in r1.stdout and before == SSH_CONFIG_BLOCK,
+             "and ssh gets no line that would run it; the command to log in names the user\n" + r1.stdout + before)]
 
 
 def case_second_run_changes_nothing(root):
@@ -1323,7 +1516,8 @@ CASES = [case_show_writes_nothing, case_show_names_the_pinned_archive, case_step
          case_path_line_goes_in_once, case_bad_input_refused, case_old_email_option_still_runs,
          case_wrong_username_is_corrected, case_second_login_needs_one_browser, case_own_settings_come_back,
          case_failed_sign_in_changes_no_login, case_certificate_names_are_checked, case_agent_that_takes_no_certificate,
-         case_address_is_shown_while_step_waits, case_step_too_old, case_host_proves_a_login, case_many_keys_warned,
+         case_address_is_shown_while_step_waits, case_ssh_signs_in_by_itself, case_ssh_opens_no_browser_without_a_person,
+         case_refused_sign_in_pauses, case_two_ssh_share_one_sign_in, case_own_short_names_stay, case_step_too_old, case_host_proves_a_login, case_many_keys_warned,
          case_login_command, case_login_command_not_ours, case_macos_trust_refused,
          case_macos_trust_ok, case_macos_present_untrusted, case_macos_uninstall_removes_trust,
          case_under_sudo_skips_step, case_uninstall_step_settings, case_own_step_at_other_version_is_replaced,
