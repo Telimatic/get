@@ -170,7 +170,7 @@ FAKE_SYSCTL = "#!/bin/sh\necho 0\n"
 # it runs the REAL ssh client on the case's own ~/.ssh/config (-F, so neither the box's system
 # file nor root's own config is read). FAKE_SSH_NO_G models an ssh too old for -G.
 FAKE_SSH = r"""#!/bin/sh
-export SHELL=/bin/sh   # ssh runs the block's `exec` line with it, and the case's zsh may not be here
+export SHELL="${FAKE_SSH_SHELL:-/bin/sh}"   # ssh runs the block's `exec` line with it, and the case's zsh may not be here
 [ "$1" = "-v" ] && exec "$FAKE_REAL_SSH" "$@"
 if [ "$1" = "-G" ]; then
   printf '%s\n' "$*" >> "$FAKE_LOG_DIR/ssh-G"
@@ -284,11 +284,14 @@ class Case:
 
     def start_agent(self):
         """The real ssh-agent, empty. In /tmp: a socket's path may have about 104 letters on macOS.
-        ssh-agent goes to the background only when it listens, so there is nothing to wait for."""
+        ssh-agent starts the command only when it listens, so the line with its process number says
+        that it is ready. It lives as long as the command: `cat` ends when this rig is gone, however
+        it ended (also with SIGKILL), and the agent then ends itself within 10 seconds."""
         self.agent_dir = tempfile.mkdtemp(prefix="tsr-", dir="/tmp")
         sock = os.path.join(self.agent_dir, "a")
-        out = subprocess.run(["ssh-agent", "-s", "-a", sock], capture_output=True, text=True, check=True).stdout
-        self.agent_pid = int(re.search(r"SSH_AGENT_PID=(\d+)", out).group(1))
+        self.agent_life = subprocess.Popen(["ssh-agent", "-a", sock, "sh", "-c", 'echo "$SSH_AGENT_PID"; exec cat'],
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.agent_pid = int(self.agent_life.stdout.readline())
         return sock
 
     def stop(self):
@@ -296,6 +299,7 @@ class Case:
             os.kill(self.agent_pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
+        self.agent_life.communicate()     # closes its input, so `cat` ends too
         shutil.rmtree(self.agent_dir, ignore_errors=True)
 
     def agent(self, *args):
@@ -721,18 +725,30 @@ def case_refused_sign_in_pauses(root):
     soon = ssh_on_terminal(c, FULL)
     at(1060)
     later = ssh_on_terminal(c, FULL, FAKE_BROWSER_NO="1", FAKE_BROWSER_CLOCK="1180")    # nobody answered for 2 minutes
-    at(1180 + 3599)
+    at(1180 + 90 * 86400)
     night = ssh_on_terminal(c, FULL)
     p = subprocess.run([os.path.join(c.home, ".local/bin/telimatic-login")], env=dict(c.env, FAKE_CA_USER="jsmith"), capture_output=True,
                        text=True, stdin=subprocess.DEVNULL, timeout=120)
     c.agent("-D")
     after = ssh_on_terminal(c, FULL)
+    pause = write_home(c, ".cache/telimatic-login/pause", "nobody\n")
+    c.agent("-D")
+    again = c.run("--step", FAKE_CA_USER="jsmith")
+    c.agent("-D")
+    by_setup = ssh_on_terminal(c, FULL)
+    with open(pause, "w") as f:
+        f.write("nobody\n")
+    seen = ssh_on_terminal(c, FULL)
+    c.agent("-D")
+    by_step = ssh_on_terminal(c, FULL)
     return [
         (refused[:2] == ("ubuntu@" + FULL, 1) and "did not work" in refused[2], f"refused: ssh goes on with the person's own user: {refused}"),
         (soon[:2] == ("ubuntu@" + FULL, 0) and "To try again now: telimatic-login" in soon[2], f"59 seconds later: no browser: {soon}"),
-        (later[:2] == ("ubuntu@" + FULL, 1), f"60 seconds later: one new try: {later}"),
-        (night[:2] == ("ubuntu@" + FULL, 0), f"nobody answered the browser: no new one for an hour: {night}"),
+        (later[:2] == ("ubuntu@" + FULL, 1) and "nobody answered" in later[2], f"60 seconds later: one new try, and nobody answers: {later}"),
+        (night[:2] == ("ubuntu@" + FULL, 0) and "telimatic-login" in night[2], f"nobody answered the browser: no new one, 90 days later too: {night}"),
         (p.returncode == 0 and after[:2] == ("jsmith@" + FULL, 1), f"telimatic-login by hand ends the pause: {after}\n" + out_of(p)),
+        (again.returncode == 0 and by_setup[:2] == ("jsmith@" + FULL, 1), f"so does the setup script: {by_setup}\n" + out_of(again)),
+        (seen[:2] == ("jsmith@" + FULL, 0) and by_step[:2] == ("jsmith@" + FULL, 1), f"and a certificate that came another way: {seen} {by_step}"),
     ]
 
 
@@ -755,23 +771,124 @@ def case_two_ssh_share_one_sign_in(root):
     dead.wait()
     write_home(c, ".cache/telimatic-login/lock/pid", f"{dead.pid}\n")
     left = ssh_on_terminal(c, FULL)
+    gone = not os.path.exists(os.path.join(c.home, ".cache/telimatic-login/lock"))
+    # A lock whose process lives on (an ssh that Ctrl-Z stopped). The 150 waits of one second take no time here.
+    c.agent("-D")
+    write_home(c, ".cache/telimatic-login/lock/pid", f"{os.getpid()}\n")
+    c.write_exec(os.path.join(c.bin, "sleep"), "#!/bin/sh\n")
+    held = ssh_on_terminal(c, FULL)
+    shutil.rmtree(os.path.join(c.home, ".cache/telimatic-login/lock"))
     return [
         (shown and waits and went == ["jsmith@" + FULL] * 2 and visits == 1, f"two at once: one browser, both log in: {went} {visits}\n{a.seen}\n{b.seen}"),
         (left[:2] == ("jsmith@" + FULL, 1), f"a lock with a dead process does not hold ssh back: {left}"),
-        (not os.path.exists(os.path.join(c.home, ".cache/telimatic-login/lock")), "the lock is gone at the end"),
+        (gone, "the lock is gone at the end"),
+        (held[1] == 0 and "@" + FULL in held[0] and not held[0].startswith("jsmith@") and "still holds the sign-in" in held[2],
+         f"a lock that is never given back: ssh says so and goes on: {held}"),
     ]
 
 
 def case_own_short_names_stay(root):
-    own = "Host db1.example.oci\n    HostName 192.0.2.7\n    User ubuntu\nHost *.lab.aws\n    HostName lab.example.org\n"
-    c = signed_in_case(root, own)
-    names = {n: ssh_config_of(c, n)["hostname"] for n in ("db1.example.oci", "x.lab.aws", SHORT)}
-    text = c.read(".ssh/config")
+    """Names under .oci and .aws that the person has already, in the config or in known_hosts, go where
+    they went before, and the run names them. All others are ours."""
+    own = ("Host db1.example.oci\n    HostName 192.0.2.7\n    User ubuntu\nHost *.lab.aws\n    HostName lab.example.org\n"
+           "Host db.corp.aws\n    User dba\nHost *.prod.aws\n    ProxyJump jump.example.org\nHost * !not.corp.aws\n    Compression yes\n"
+           "Host *.oci\n    ServerAliveInterval 30\n")
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwn\n"
+    want = {"db1.example.oci": "192.0.2.7", "x.lab.aws": "lab.example.org", "db.corp.aws": "db.corp.aws", "x.prod.aws": "x.prod.aws",
+            "not.corp.aws": "not.corp.aws", "bastion.client.aws": "bastion.client.aws",
+            "ours.example.oci": "ours.example.oci.telimatic.internal", "repost.aws": "repost.aws", SHORT: FULL}
+
+    def view(c):
+        return {n: ssh_config_of(c, n)["hostname"] for n in want}
+    c = Case(root)
+    write_home(c, ".ssh/config", own)
+    write_home(c, ".ssh/known_hosts", f"bastion.client.aws,192.0.2.8 {key}ours.example.oci {key}[ours.example.oci.telimatic.internal]:2222 {key}")
+    c.first = c.run("--step", "--host", "db.corp.aws", FAKE_CA_USER="jsmith")
+    names, text = view(c), c.read(".ssh/config")
     again = c.run("--step", "--no-login")
     return [
-        (names == {"db1.example.oci": "192.0.2.7", "x.lab.aws": "lab.example.org", SHORT: FULL}, f"a short name of the person's own keeps its HostName: {names}"),
+        (names == want, f"a name that the person has keeps its place: {names}\n{text.decode()}"),
+        (all(n in c.first.stdout.partition("Not changed")[2].partition("Until")[0] for n in ("*.lab.aws", "*.prod.aws", "bastion.client.aws", "db.corp.aws", "and 1 more")),
+         "the run names them, five at most\n" + c.first.stdout),
+        ("ssh db.corp.aws.telimatic.internal\n" in c.first.stdout, "the command to log in has the full name for a name that was left out\n" + c.first.stdout),
         (again.returncode == 0 and c.read(".ssh/config") == text and "nothing to do" in again.stdout, "a later run without a sign-in keeps the lines\n" + out_of(again)),
     ]
+
+
+def case_own_full_name_lines(root):
+    """ssh matches "Host" with the name that was typed. The block makes ssh read the file again under the
+    full name, so a person's own lines for our full names hold for a short name too, with a certificate
+    and without one."""
+    own = "host *.oci.telimatic.internal db.example.org\n    User blue\n    Port 2222\n"
+    c = signed_in_case(root, own)
+    without = [(ssh_config_of(c, n)["user"], ssh_config_of(c, n)["port"]) for n in (FULL, SHORT)]
+    went = ssh_on_terminal(c, SHORT)
+    return [
+        (without == [("blue", "2222")] * 2, f"no certificate: the person's own user and port for the full and the short name: {without}"),
+        (went[:2] == ("jsmith@" + FULL, 1) and ssh_config_of(c, SHORT)["port"] == "2222", f"with one: our username, and the own port still: {went}"),
+    ]
+
+
+def case_blake_canonicalize_lines(root):
+    """A person who has CanonicalizeHostname at the top of the file already: the block goes above it and
+    takes over only our short names; for every other name the person's lines work as before."""
+    own = ("CanonicalizeHostname yes\nCanonicalDomains telimatic.internal\nCanonicalizeMaxDots 5\nCanonicalizeFallbackLocal yes\n"
+           "Host *.oci.telimatic.internal\n    User blue\n    Port 2222\n"
+           "Host db.corp.aws\n    User dba\nHost *.prod.aws\n    ProxyJump jump.example.org\nHost gw.oci\n    HostName 192.0.2.9\n")
+    c = Case(root)
+    write_home(c, ".ssh/config", own)
+    write_home(c, ".ssh/known_hosts", "bastion.client.aws ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwn\n")
+    names = ("db.corp.aws", "x.prod.aws", "bastion.client.aws", "gw.oci", "repost.aws", "github.com")
+    before = {n: ssh_config_of(c, n)["hostname"] for n in names}
+    r = c.run("--step", FAKE_CA_USER="jsmith")
+    after = {n: ssh_config_of(c, n)["hostname"] for n in names}
+    short = ssh_config_of(c, SHORT)
+    text = c.read(".ssh/config")
+    again = c.run("--step", FAKE_CA_USER="jsmith")
+    return [
+        (r.returncode == 0 and text.decode().endswith(own) and after == before, f"own names go where they went before: {before} {after}\n" + out_of(r)),
+        ((short["hostname"], short["user"], short["port"], short["stricthostkeychecking"]) == (FULL, "jsmith", "2222", "true"),
+         f"a short name: the full name, our username, the person's own port, strict host keys: {short}"),
+        (again.returncode == 0 and c.read(".ssh/config") == text, "a second run writes the same file\n" + out_of(again)),
+    ]
+
+
+def case_older_block(root):
+    """A block with a username and without today's Match line: it becomes the strict one, with no login
+    line, and the username in it still saves the next run one of the two sign-ins."""
+    checks = []
+    for name, more in [("plain", "    User jsmith\n    IdentityAgent SSH_AUTH_SOCK\n"),
+                       ("another Match", 'Match host *.telimatic.internal exec "ssh-add -l | grep -q telimatic-ssh"\n    User jsmith\n')]:
+        old = SSH_CONFIG_BLOCK.replace("Host *\n", more + "Host *\n")
+        c = Case(os.path.join(root, name.replace(" ", "-")))
+        write_home(c, ".ssh/config", old + "Host a\n    User al\n")
+        r = c.run("--step", "--no-login")
+        checks.append((r.returncode == 0 and c.read(".ssh/config").decode() == SSH_CONFIG_BLOCK + "Host a\n    User al\n",
+                       f"{name}, no sign-in: the strict block\n{c.read('.ssh/config').decode()}\n" + out_of(r)))
+        write_home(c, ".ssh/config", old)
+        r = c.run("--step", FAKE_CA_USER="jsmith")
+        checks.append((r.returncode == 0 and c.logins() == [FIRST_LOGIN + " --principal jsmith"] and ssh_g(c, FULL, "user") == "jsmith",
+                       f"{name}, with a sign-in: one browser: {c.logins()}\n" + out_of(r)))
+    return checks
+
+
+def case_shell_that_cannot_run_the_line(root):
+    """ssh runs the `exec` line with the person's shell. One that cannot: the command to log in names the user."""
+    c = Case(root)
+    c.write_exec(os.path.join(c.bin, "oddshell"), "#!/bin/sh\nexit 1\n")
+    r = c.run("--step", FAKE_CA_USER="jsmith", FAKE_SSH_SHELL=os.path.join(c.bin, "oddshell"))
+    return [(r.returncode == 0 and "ssh jsmith@<server>.telimatic.internal\n" in r.stdout and "does not follow the new lines" in r.stdout
+             and "The short name works" not in r.stdout, "the username goes before the @\n" + out_of(r))]
+
+
+def case_login_command_with_no_path(root):
+    """A program with a window can start ssh with an empty PATH: nothing from the current folder may run."""
+    c = signed_in_case(root)
+    here = os.path.join(root, "here")
+    c.write_exec(os.path.join(here, "ssh-add"), f"#!/bin/sh\n: > '{here}/ran'\nexit 1\n")
+    p = subprocess.run(["/bin/bash", os.path.join(c.home, ".local/bin/telimatic-login"), "--auto"], env=dict(c.env, PATH=""), cwd=here,
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+    return [(p.returncode == 1 and os.listdir(here) == ["ssh-add"], f"a program in the current folder does not run: {os.listdir(here)}\n" + out_of(p))]
 
 
 def case_step_too_old(root):
@@ -895,8 +1012,7 @@ def case_ca_unreachable_fails(root):
 
 
 def case_login_failure_fails(root):
-    """Each refusal gets the words that help: the texts are step's and the CA's own (step 0.31.0
-    against step-ca 0.30.2 with the production template, 2026-12-21)."""
+    """Each refusal gets the words that help: the texts are step's and the login server's own."""
     checks = []
     for says, env, want in [
             ("The request could not be completed: this Google account is not on the people list (inventory users).", {}, "--user ext-<your name>"),
@@ -1518,7 +1634,8 @@ CASES = [case_show_writes_nothing, case_show_names_the_pinned_archive, case_step
          case_wrong_username_is_corrected, case_second_login_needs_one_browser, case_own_settings_come_back,
          case_failed_sign_in_changes_no_login, case_certificate_names_are_checked, case_agent_that_takes_no_certificate,
          case_address_is_shown_while_step_waits, case_ssh_signs_in_by_itself, case_ssh_opens_no_browser_without_a_person,
-         case_refused_sign_in_pauses, case_two_ssh_share_one_sign_in, case_own_short_names_stay, case_step_too_old, case_host_proves_a_login, case_many_keys_warned,
+         case_refused_sign_in_pauses, case_two_ssh_share_one_sign_in, case_own_short_names_stay, case_own_full_name_lines, case_blake_canonicalize_lines,
+         case_older_block, case_shell_that_cannot_run_the_line, case_login_command_with_no_path, case_step_too_old, case_host_proves_a_login, case_many_keys_warned,
          case_login_command, case_login_command_not_ours, case_macos_trust_refused,
          case_macos_trust_ok, case_macos_present_untrusted, case_macos_uninstall_removes_trust,
          case_under_sudo_skips_step, case_uninstall_step_settings, case_own_step_at_other_version_is_replaced,
@@ -1532,6 +1649,7 @@ CASES = [case_show_writes_nothing, case_show_names_the_pinned_archive, case_step
 
 
 def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))     # so that "finally" runs
     cases = CASES + ([case_network] if "--network" in sys.argv[1:] else [])
     try:
         return run_cases(cases)

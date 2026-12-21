@@ -163,13 +163,19 @@ HOST_CA_MARK="# added by telimatic-setup: the Telimatic SSH host CA (get.telimat
 # block back to every host, so your own settings at the top of the file keep their meaning.
 #
 # The other lines go in only after a sign-in that worked:
-#   * "Host *.oci *.aws": the short name of a server works (`ssh web1.oci` for web1.oci.telimatic.internal).
-#     A short name for which your own config already sets another HostName is left out ("!name").
+#   * "Host *.*.oci *.*.aws": the short name of a server works (`ssh web1.east.oci` for
+#     web1.east.oci.telimatic.internal). A name that your own config or known_hosts already has is left out
+#     ("!name"): .aws is also a public top-level domain, and another company can have names under both.
+#     CanonicalizeHostname makes ssh read the file a second time under the full name, so your own
+#     "Host *.telimatic.internal" lines hold for the short name too. CanonicalizeMaxDots 1: with no DNS
+#     question, because the full name has more dots. (Not CanonicalDomains, which asks DNS for the full
+#     name and only then reads its lines: your own "Host *" lines, a 1Password agent there, would win.)
 #   * "Match ... exec": ssh runs `telimatic-login --auto` at each connection to one of our names. With a
 #     valid certificate in your key agent it answers yes at once. With none, and a person at a
 #     terminal, it opens the browser for the next one. Else it answers no, and your own settings,
 #     keys and agent hold for our servers, as if these lines were not there. With another name before the
 #     @ (`ssh ubuntu@<server>`) ssh does not run it: "user" lists your name here and your name there.
+#     "!canonical": not again in that second reading.
 #   * User: your username on our servers, so `ssh <server>` needs no name.
 #   * IdentityAgent SSH_AUTH_SOCK, IdentitiesOnly no: a config that sends every host to another agent
 #     (1Password's "IdentityAgent ..."), or that says "IdentitiesOnly yes", would hide the certificate,
@@ -180,7 +186,8 @@ SSH_CONFIG_BEGIN="# >>> telimatic-setup: refuse an unknown host key for *.telima
 SSH_CONFIG_END="# <<< telimatic-setup <<<"
 SSH_CONFIG_STRICT="Host *.telimatic.internal
     StrictHostKeyChecking yes"
-SSH_CONFIG_SHORT="Host *.oci *.aws"
+SSH_CONFIG_SHORT="Host *.*.oci *.*.aws"
+SSH_CONFIG_MATCH="Match !canonical host *.telimatic.internal user"
 SSH_CONFIG_AUTO="exec \"test -x ~/.local/bin/telimatic-login && ~/.local/bin/telimatic-login --auto\""
 ssh_config_block() { # [USERNAME LOCAL-USERNAME-PATTERN SHORT-NAMES-LEFT-OUT]
     SSH_CONFIG_BLOCK="${SSH_CONFIG_BEGIN}
@@ -188,7 +195,9 @@ ${SSH_CONFIG_STRICT}${1:+
 ${SSH_CONFIG_SHORT}${3:-}
     HostName %h.telimatic.internal
     StrictHostKeyChecking yes
-Match host *.telimatic.internal user ${2:-},$1 ${SSH_CONFIG_AUTO}
+    CanonicalizeHostname yes
+    CanonicalizeMaxDots 1
+${SSH_CONFIG_MATCH} ${2:-},$1 ${SSH_CONFIG_AUTO}
     User $1
     IdentityAgent SSH_AUTH_SOCK
     IdentitiesOnly no}
@@ -798,10 +807,15 @@ ssh_config_file() {
 
 ssh_config_done() {
     [ -f "${SSH_CONFIG}" ] || return 1
-    # The username that an earlier run wrote stays, unless this run knows a newer one.
+    # The username that an earlier run wrote stays, unless this run knows a newer one. A block with no
+    # such Match line (an older form) becomes the strict one: the next sign-in adds the rest.
     if [ -z "${SSH_CONFIG_USER_KNOWN:-}" ]; then
-        ssh_config_block "$(ssh_config_user_line)" "$(ssh_config_our_lines | sed -n 's/^Match host [^ ]* user \([^ ]*\),[^ ,]* exec .*/\1/p')" \
-            "$(ssh_config_our_lines | awk -v h="${SSH_CONFIG_SHORT}" 'index($0, h) == 1 { print substr($0, length(h) + 1); exit }')"
+        if ssh_config_our_lines | grep -F -- "${SSH_CONFIG_MATCH} " >/dev/null; then
+            ssh_config_block "$(ssh_config_user_line)" "$(ssh_config_our_lines | sed -n 's/^Match !canonical host [^ ]* user \([^ ]*\),[^ ,]* exec .*/\1/p')" \
+                "$(ssh_config_our_lines | awk -v h="${SSH_CONFIG_SHORT}" 'index($0, h) == 1 { print substr($0, length(h) + 1); exit }')"
+        else
+            ssh_config_block
+        fi
     fi
     [ "$(head -n "$(printf '%s\n' "${SSH_CONFIG_BLOCK}" | wc -l)" "${SSH_CONFIG}")" = "${SSH_CONFIG_BLOCK}" ]
 }
@@ -818,11 +832,13 @@ ssh_config_user_line() {
     ssh_config_our_lines | awk '$1 == "User" && !seen { print $2; seen = 1 }'
 }
 
-# What the person's OWN config (without our block) says for our names: lines "user NAME" and
-# "agent PATH", each once, only where it differs from ssh's own default, and "short PATTERN" for a
-# short name (web1.oci) that it sends to another HostName. ssh itself answers: with -v it names each
-# file it reads (so an Include counts), and -G prints what it would use and connects nowhere. The
-# names: every Host and Match host pattern of those files, and known_hosts.
+# What the person's OWN config (without our block) says for our names, one line for each:
+#   user NAME, agent PATH   only where it differs from ssh's own default
+#   short PATTERN           a name under .oci or .aws that the person has already, so it is not ours to
+#                           take: in the config or in known_hosts, and not known there as our server
+#                           (<name>.telimatic.internal). "Host *.oci" alone, with no HostName, is no such name.
+# ssh itself answers: with -v it names each file it reads (so an Include counts), and -G prints what it
+# would use and connects nowhere. The names: every Host and Match pattern of those files, and known_hosts.
 ssh_config_own() {
     [ -f "${SSH_CONFIG}" ] && command -v ssh >/dev/null 2>&1 || return 0
     local own="${TMPDIR_SELF:?}/ssh_config_own" names="${TMPDIR_SELF:?}/ssh_names" name="" default="" f="" got=""
@@ -839,16 +855,21 @@ ssh_config_own() {
                      }' "${f}"
             done
         [ ! -f "${KNOWN_HOSTS}" ] || awk '$1 !~ /^[@#|]/ { n = split($1, p, ","); for (j = 1; j <= n; j++) print p[j] }' "${KNOWN_HOSTS}"
-    } | tr -d '"[]' | sed -e 's/:[0-9]*$//' | sort -u > "${names}"
+    } | tr -d '"[]!' | sed -e 's/:[0-9]*$//' | sort -u > "${names}"
     { sed 's/[*?]/x/g' "${names}" | grep -E '^[A-Za-z0-9.-]+[.]telimatic[.]internal$' | sort -u | head -n 100 || true; } |
         while IFS= read -r name; do
             ssh -G -F "${own}" "${name}" </dev/null 2>/dev/null | awk '$1 == "user" || $1 == "identityagent"' || true
         done | { grep -vxF -e "${default:-none}" -e "identityagent SSH_AUTH_SOCK" || true; } | sed 's/^identityagent /agent /' | sort -u
-    { grep -E '^[A-Za-z0-9.*?-]+[.](oci|aws)$' "${names}" | head -n 100 || true; } |
+    { grep -E '^[A-Za-z0-9.*?-]+[.](oci|aws)$' "${names}" | head -n 500 || true; } |
         while IFS= read -r name; do
             f="$(tr '*?[:upper:]' 'xx[:lower:]' <<<"${name}")"
             got="$(ssh -G -F "${own}" "${f}" </dev/null 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')" || true
-            case "${got}" in ""|"${f}"|"${f}.telimatic.internal") ;; *) printf 'short %s\n' "${name}" ;; esac
+            case "${got}" in ""|"${f}.telimatic.internal") continue ;; esac
+            if [ "${got}" = "${f}" ]; then
+                case "${name}" in "*.oci"|"*.aws"|"*.*.oci"|"*.*.aws") continue ;; esac
+                if grep -qixF -- "${f}.telimatic.internal" "${names}"; then continue; fi
+            fi
+            printf 'short %s\n' "${name}"
         done
 }
 
@@ -862,12 +883,18 @@ ssh_config_signed_in() {
     me="$(ssh -G -F /dev/null host.telimatic.internal </dev/null 2>/dev/null | sed -n 's/^user //p' | sed 's/[^A-Za-z0-9._-]/?/g')" || true
     ssh_config_block "${LOGIN_USER}" "${me:-${LOGIN_USER}}" "$(sed -n 's/^short / !/p' <<<"${OWN_SETTINGS}" | tr -d '\n')"
     SSH_CONFIG_USER_KNOWN=1
-    if ssh_config_done; then return 0; fi
     if [ -e "${SSH_CONFIG}" ] && [ ! -w "${SSH_CONFIG}" ]; then
         ssh_config_install      # it prints the block to add by hand
     else
         ssh_config_install >/dev/null
     fi
+    # ssh says whether it follows the lines: it runs `exec` with the person's own shell.
+    if [ "$(ssh_would_use host.telimatic.internal user)" = "${LOGIN_USER}" ]; then SSH_FOLLOWS=1; fi
+}
+
+# One setting that ssh would use for a name. Connects nowhere.
+ssh_would_use() {
+    ssh -G "$1" </dev/null 2>/dev/null | awk -v k="$2" '$1 == k && !seen { print $2; seen = 1 }' || true
 }
 
 # How many of our marker lines the file holds: "0 0" (none), "1 1" (one block), else broken.
@@ -959,6 +986,7 @@ ssh_config_install() {
     if [ ! -d "${HOME}/.ssh" ]; then
         mkdir -m 0700 "${HOME}/.ssh"
     fi
+    SSH_CONFIG_USER_OLD="$(ssh_config_user_line)"     # for the sign-in, when this run takes an older block out
     new="$(mktemp "${TMPDIR_SELF:?}/ssh_config.XXXXXX")" || die "mktemp made no file in ${TMPDIR_SELF}."
     [ -f "${new}" ] || die "mktemp made no file in ${TMPDIR_SELF}."
     ssh_config_rewrite "${new}" top
@@ -1233,7 +1261,7 @@ login_cmd_install() {
 #                          terminal the browser for a new one. Else exit 1: ssh uses your own settings.
 set -u
 export LC_ALL=C
-PATH="${PATH:-}:/usr/bin:/bin:/usr/sbin:/sbin"     # a GUI program can start ssh with less
+PATH="${PATH:+${PATH}:}/usr/bin:/bin:/usr/sbin:/sbin"     # a GUI program can start ssh with less
 STATE="${HOME}/.cache/telimatic-login"
 
 tell() { printf 'telimatic-login: %s\n' "$*" >&2; }
@@ -1288,7 +1316,10 @@ lock() {
         pid="$(cat "${STATE}/lock/pid" 2>/dev/null)"
         if [ -n "${pid}" ] && ! kill -0 "${pid}" 2>/dev/null; then rm -rf "${STATE:?}/lock"; continue; fi
         if [ "${n}" -ge 150 ]; then
-            [ -z "${pid}" ] || return 1
+            if [ -n "${pid}" ]; then
+                tell "another ssh still holds the sign-in, so ssh goes on with your own settings. To sign in now: telimatic-login"
+                return 1
+            fi
             rm -rf "${STATE:?}/lock"
             n=0
             continue
@@ -1302,17 +1333,21 @@ lock() {
     echo "$$" > "${STATE}/lock/pid"
 }
 
-# No new try before the time in the file "pause": 1 minute after a refused sign-in, 1 hour when nobody
-# answered the browser (a script that runs at night in a terminal must not open one again and again).
+# No new try while the file "pause" says so: until the time in it, 1 minute after a refused sign-in; or,
+# with "nobody" in it, until a certificate is there again, because nobody answered the browser (a
+# program that runs ssh in a terminal at night must not open one again and again).
 paused() {
     local t=""
     t="$(cat "${STATE}/pause" 2>/dev/null)"
-    case "${t}" in ""|*[!0-9]*) return 1 ;; esac
+    case "${t}" in nobody) return 0 ;; ""|*[!0-9]*) return 1 ;; esac
     [ "$(date +%s)" -lt "${t}" ]
 }
 
 auto() {
-    held && return 0
+    if held; then
+        [ ! -e "${STATE}/pause" ] || rm -f "${STATE}/pause"
+        return 0
+    fi
     person || return 1
     mkdir -p "${STATE}" 2>/dev/null || return 1
     if ! paused; then
@@ -1327,12 +1362,12 @@ auto() {
         tell "no valid certificate, and the login server does not answer (is WARP on?). ssh goes on with your own settings."
         return 1
     fi
-    local start="" end="" wait=60
+    local start="" end=""
     start="$(date +%s)"
     TMPDIR_SELF="$(mktemp -d)" || return 1
     if ! agent_takes_certificate; then
         rm -rf "${TMPDIR_SELF:?}"
-        echo "$((start + wait))" > "${STATE}/pause"
+        echo "$((start + 60))" > "${STATE}/pause"
         tell "the key agent of this terminal cannot hold a certificate. Run the setup script again: it says what to do."
         return 1
     fi
@@ -1344,8 +1379,12 @@ auto() {
         return 0
     fi
     end="$(date +%s)"
-    if [ "$((end - start))" -ge 110 ]; then wait=3600; fi
-    echo "$((end + wait))" > "${STATE}/pause"
+    if [ "$((end - start))" -ge 110 ]; then     # step gives up after 2 minutes
+        echo nobody > "${STATE}/pause"
+        tell "nobody answered the browser. ssh goes on with your own settings, and opens no browser until you ran telimatic-login."
+        return 1
+    fi
+    echo "$((end + 60))" > "${STATE}/pause"
     tell "the sign-in did not work. ssh goes on with your own settings. To try again: telimatic-login"
     return 1
 }
@@ -1368,6 +1407,7 @@ rm -f "${STATE}/pause"
 CMD
     } > "${TMPDIR_SELF:?}/telimatic-login"
     install -m 0755 "${TMPDIR_SELF:?}/telimatic-login" "${LOGIN_CMD}"
+    rm -f "${HOME:?}/.cache/telimatic-login/pause"
 }
 
 login_cmd_uninstall() {
@@ -1454,6 +1494,7 @@ login() {
     # A name from an earlier run saves the first of two sign-ins.
     ssh_config_file
     if [ -z "${LOGIN_USER}" ]; then LOGIN_USER="$(ssh_config_user_line)"; fi
+    if [ -z "${LOGIN_USER}" ]; then LOGIN_USER="${SSH_CONFIG_USER_OLD:-}"; fi
     say "Sign-in: a browser opens. Choose your Google account that ends in @telimatic.com."
     say "  No password for our servers exists, and you do not need to know your username there."
     local rc=0 told=""
@@ -1495,17 +1536,22 @@ login_done() {
     on_path || next="${LOGIN_CMD}"
     say ""
     say "DONE. You are signed in. Your username on our servers is \"${LOGIN_USER}\"."
-    local server="<server>" at="" own_user="" own_agent=""
+    local server="<server>" at="" own_user="" own_agent="" own_left=""
     if [ -n "${VERIFY_HOST}" ]; then server="${VERIFY_HOST%.telimatic.internal}"; fi
-    # No username in the ssh config (a file this script may not write): it goes before the @.
-    [ -n "$(ssh_config_user_line)" ] || at="${LOGIN_USER}@"
-    case "${at}:${server}" in
-        :*.oci|:*.aws) ;;
-        *) server="${server}.telimatic.internal" ;;
-    esac
+    # No username in the ssh config (a file this script may not write), or an ssh that does not follow
+    # it: the username goes before the @.
+    if [ -z "$(ssh_config_user_line)" ] || [ -z "${SSH_FOLLOWS:-}" ]; then at="${LOGIN_USER}@"; fi
+    if [ -n "${at}" ] || [ "$(ssh_would_use "${server}" hostname)" != "${server}.telimatic.internal" ]; then
+        server="${server}.telimatic.internal"
+    fi
     say "  Log in      : ssh ${at}${server}"
     if [ -z "${at}" ]; then
-        say "                The short name works too, without .telimatic.internal: ssh <name>.oci, ssh <name>.aws"
+        say "                The short name works too, without .telimatic.internal: ssh <name>.<region>.oci"
+        say "                Every name <x>.<y>.oci or <x>.<y>.aws now goes to our servers. To keep one of your own,"
+        say "                add a Host line for it to ~/.ssh/config and run this again."
+    elif [ -n "$(ssh_config_user_line)" ]; then
+        say "  NOTE        : ssh does not follow the new lines in ${SSH_CONFIG} (it runs them with your shell,"
+        say "                ${SHELL:-unknown}), so write your username before the @."
     fi
     say "  Also for    : scp, rsync, git over ssh, VS Code Remote-SSH, and a jump:"
     say "                ssh -J ${at}<server>.telimatic.internal ${at}<server>.telimatic.internal"
@@ -1519,6 +1565,11 @@ login_done() {
     if [ -n "${own_agent}" ] && [ -z "${at}" ]; then
         say "  Changed     : while you are signed in, a login as ${LOGIN_USER} uses the keys of this terminal's key"
         say "                agent, not those of ${own_agent% }."
+    fi
+    own_left="$(sed -n 's/^short //p' <<<"${OWN_SETTINGS}" | awk 'NR <= 5 { l = l $0 " " } END { if (NR > 5) l = l "and " NR - 5 " more "; print l }')"
+    if [ -n "${own_left}" ] && [ -z "${at}" ]; then
+        say "  Not changed : your own ssh config or known_hosts has these names, so they go where they went before:"
+        say "                ${own_left% }. If one of them is our server, type its full name."
     fi
     say "  Until       : ${CERT_END}."
     if [ -z "${at}" ]; then
@@ -1612,8 +1663,8 @@ plan() {
         say "  5. sign-in       : a browser opens: choose your @telimatic.com Google account. No question is asked here."
         say "                     Then, only when it worked: lines for your username and this terminal's key agent"
         say "                     into the block above, which hold only while the certificate is there (16 hours),"
-        say "                     and the command telimatic-login into ${STEP_BIN_DIR}. Then \"ssh <name>.oci\" and"
-        say "                     \"ssh <name>.aws\" work with no .telimatic.internal, and ssh in a terminal opens the"
+        say "                     and the command telimatic-login into ${STEP_BIN_DIR}. Then \"ssh <name>.<region>.oci\" and"
+        say "                     \"ssh <name>.<region>.aws\" work with no .telimatic.internal, and ssh in a terminal opens the"
         say "                     browser by itself when the certificate has ended."
         [ -z "${VERIFY_HOST}" ] || say "                     At the end, one login to ${VERIFY_HOST} as the proof."
     fi

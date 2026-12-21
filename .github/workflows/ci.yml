@@ -145,8 +145,7 @@ jobs:
           (Get-Command ssh).Source
           Set-Service ssh-agent -StartupType Manual
           Start-Service ssh-agent
-      - name: rig on Windows PowerShell 5.1 with Windows ssh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/team-setup-rig/pwsh-rig.ps1
+      # First: it leaves the real step.exe (the uninstall keeps it), which the rig asks for a certificate's end time.
       - name: the whole script without the sign-in, and back
         timeout-minutes: 5
         run: |
@@ -154,3 +153,8 @@ jobs:
           & $s -Yes -NoLogin
           Get-Content "$HOME\.ssh\config" -TotalCount 5
           & $s -Uninstall -Yes
+      - name: rig on Windows PowerShell 5.1 with Windows ssh
+        run: |
+          $env:RIG_REAL_STEP = "$env:LOCALAPPDATA\Programs\step\step.exe"
+          & $env:RIG_REAL_STEP version
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests/team-setup-rig/pwsh-rig.ps1

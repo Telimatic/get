@@ -148,17 +148,19 @@ $TelimaticSshConfigBlock = @(
     '# <<< telimatic-setup <<<'
 )
 # After a sign-in that worked, more lines go in before "Host *" (Get-TelimaticSshConfigBlock). First the
-# short names: `ssh web1.oci` for web1.oci.telimatic.internal (a short name for which your own config
-# sets another HostName is left out, "!name"). Then a "Match" part: your
-# username, and IdentitiesOnly no, so that a config with "IdentitiesOnly yes" does not hide the
-# certificate. ssh runs the `exec` command at each connection to one of our names, so the part holds
-# only while our certificate is in the agent, and without one your own settings hold. Three things differ
-# from telimatic-setup.sh. No IdentityAgent line: on Windows ssh finds the agent by its named pipe. The
-# Windows agent keeps a certificate after its 16 hours, until the next telimatic-login takes it out. And
+# short names: `ssh web1.east.oci` for web1.east.oci.telimatic.internal (a name that your own config or
+# known_hosts has already is left out, "!name"; the comment in telimatic-setup.sh says why, and what the
+# two Canonicalize lines do). Then a "Match" part: your username, and IdentitiesOnly no, so that a config
+# with "IdentitiesOnly yes" does not hide the certificate. ssh runs the `exec` command at each
+# connection to one of our names: telimatic-login.cmd --check says whether the agent holds a certificate
+# that has not ended, and without one your own settings hold. ">nul" must stay: Windows ssh gives the
+# command its own standard output, and a line there breaks scp, sftp, git and rsync. ("%%" is a "%" for
+# ssh, and `cd` takes a folder with spaces with no quotes, which this line cannot hold.) Two things differ
+# from telimatic-setup.sh. No IdentityAgent line: on Windows ssh finds the agent by its named pipe. And
 # ssh does not open the browser by itself: on Windows this script has no safe way to tell a person at a
 # terminal from a program, so after 16 hours you run telimatic-login.
-$TelimaticSshShort = 'Host *.oci *.aws'
-$TelimaticSshHeld = 'exec "ssh-add -l 2>nul | findstr /r /c:telimatic-ssh.*-CERT"'
+$TelimaticSshShort = 'Host *.*.oci *.*.aws'
+$TelimaticSshHeld = 'exec "cd /d %%LOCALAPPDATA%%\Programs\step 2>nul && .\telimatic-login.cmd --check >nul 2>nul"'
 # The certificate's name in the key agent, and the mark in telimatic-login.cmd.
 $TelimaticCertComment = 'telimatic-ssh'
 $TelimaticLoginCmdMark = 'rem written by telimatic-setup (get.telimatic.com/setup): a new SSH certificate for our servers'
@@ -665,10 +667,11 @@ function Get-TelimaticSshConfigBlock([string]$Username, [bool]$Plain = $false, [
     if (-not $Username) { return $TelimaticSshConfigBlock }
     if ($Plain) { $mine = @("    User $Username", '    IdentitiesOnly no') }
     else {
-        $mine = @("Match host *.telimatic.internal $TelimaticSshHeld", "    User $Username",
-                  "Match host *.telimatic.internal user $Username $TelimaticSshHeld", '    IdentitiesOnly no')
+        $mine = @("Match !canonical host *.telimatic.internal $TelimaticSshHeld", "    User $Username",
+                  "Match !canonical host *.telimatic.internal user $Username $TelimaticSshHeld", '    IdentitiesOnly no')
     }
-    $short = @("$TelimaticSshShort$LeftOut", '    HostName %h.telimatic.internal', '    StrictHostKeyChecking yes')
+    $short = @("$TelimaticSshShort$LeftOut", '    HostName %h.telimatic.internal', '    StrictHostKeyChecking yes',
+               '    CanonicalizeHostname yes', '    CanonicalizeMaxDots 1')
     # The plain form's lines come first: they belong to the block's "Host *.telimatic.internal".
     if ($Plain) { $mine = $mine + $short + $mine } else { $mine = $short + $mine }
     return @($TelimaticSshConfigBlock[0..2]) + $mine + @($TelimaticSshConfigBlock[3..4])
@@ -759,9 +762,10 @@ function Get-TelimaticSshSetting([string]$Path, [string]$Name, [string]$Key) {
 }
 
 # What the person's OWN config (without our block) says for our names: @{ Users; LeftOut }, the
-# usernames, and the short names that it sends to another HostName, as " !name !name". ssh itself
-# answers: with -v it names each file it reads (so an Include counts), and -G connects nowhere. The
-# names: every Host and Match host pattern of those files, and known_hosts.
+# usernames, and the names under .oci and .aws that the person has already (in the config or in known_hosts,
+# and not known there as our server), as " !name !name". ssh itself answers: with -v it names each file it
+# reads (so an Include counts), and -G connects nowhere. The names: every Host and Match pattern of those
+# files, and known_hosts.
 function Get-TelimaticOwnSshSettings([string]$Path) {
     $ErrorActionPreference = 'Continue'
     if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) { return @{ Users = @(); LeftOut = '' } }
@@ -774,17 +778,20 @@ function Get-TelimaticOwnSshSettings([string]$Path) {
         $files = @(& ssh -v -G -F $own host.telimatic.internal 2>&1 | ForEach-Object { if ("$_" -match 'Reading configuration data (.+?)\s*$') { $Matches[1] } } | Select-Object -Unique)
         foreach ($f in $files) {
             if (-not (Test-Path -LiteralPath $f)) { continue }
-            foreach ($l in [IO.File]::ReadAllLines($f)) { if ($l -match '^\s*(Host|Match)\s+(.+)$') { $words += @($Matches[2] -split '[\s,"]+') } }
+            foreach ($l in [IO.File]::ReadAllLines($f)) { if ($l -match '^\s*(Host|Match)\s+(.+)$') { $words += @($Matches[2] -split '[\s,"!]+') } }
         }
         foreach ($l in @(Get-TelimaticKnownHostsLines (Get-TelimaticKnownHostsPath))) { if ($l -notmatch '^[@#|]') { $words += @((($l -split '\s+')[0]) -split ',') } }
-        $names = @($words | ForEach-Object { $_ -replace '^\[(.*)\]:\d+$', '$1' -replace '[*?]', 'x' } | Where-Object { $_ -match '^[A-Za-z0-9.-]+\.telimatic\.internal$' } | Select-Object -Unique -First 100)
+        $words = @($words | ForEach-Object { $_ -replace '^\[(.*)\]:\d+$', '$1' })
+        $names = @($words | ForEach-Object { $_ -replace '[*?]', 'x' } | Where-Object { $_ -match '^[A-Za-z0-9.-]+\.telimatic\.internal$' } | Select-Object -Unique -First 100)
         $default = Get-TelimaticSshSetting $none 'host.telimatic.internal' 'user'
         $users = @($names | ForEach-Object { Get-TelimaticSshSetting $own $_ 'user' } | Where-Object { $_ -and $_ -cne $default } | Select-Object -Unique)
         $leftOut = ''
-        foreach ($p in @($words | Where-Object { $_ -match '^[A-Za-z0-9.*?-]+\.(oci|aws)$' } | Select-Object -Unique -First 100)) {
+        foreach ($p in @($words | Where-Object { $_ -match '^[A-Za-z0-9.*?-]+\.(oci|aws)$' } | Select-Object -Unique -First 500)) {
             $n = $p -replace '[*?]', 'x'
             $to = Get-TelimaticSshSetting $own $n 'hostname'
-            if ($to -and $to -ine $n -and $to -ine "$n.telimatic.internal") { $leftOut += " !$p" }
+            if (-not $to -or $to -ieq "$n.telimatic.internal") { continue }
+            if ($to -ieq $n -and ($p -match '^\*(\.\*)?\.(oci|aws)$' -or $words -contains "$n.telimatic.internal")) { continue }
+            $leftOut += " !$p"
         }
         return @{ Users = $users; LeftOut = $leftOut }
     } finally { Remove-Item -LiteralPath $own, $none -Force }
@@ -879,11 +886,15 @@ function Get-TelimaticCertificate {
 }
 
 # telimatic-login.cmd: the same sign-in in one word, for the next day. step itself says when a
-# valid certificate is already there, and takes an expired one out of the agent.
+# valid certificate is already there, and takes an expired one out of the agent. With --check: exit 0 when
+# the agent holds our certificate and it has not ended (the Windows agent keeps one that has). step reads the
+# end time: `needs-renewal` ends with 1 for a certificate that is good for longer than the time given, with 0
+# for one that is not, and with 255 for no certificate.
 function Get-TelimaticLoginCmdText([string]$Exe, [string]$Username) {
     return (@(
         '@echo off'
         $TelimaticLoginCmdMark
+        'if "%~1"=="--check" goto check'
         # `call`: a step that is a .cmd file (a package manager's) would else end this file with it.
         "call `"$Exe`" ca health >nul 2>nul"
         'if errorlevel 1 ('
@@ -892,11 +903,17 @@ function Get-TelimaticLoginCmdText([string]$Exe, [string]$Username) {
         ')'
         "call `"$Exe`" $((Get-TelimaticLoginArgs $Username) -join ' ') %*"
         'if errorlevel 1 exit /b 1'
-        "ssh-add -l 2>nul | findstr /r /c:$TelimaticCertComment.*-CERT >nul"
+        'call "%~f0" --check'
         'if errorlevel 1 ('
         '  echo Sign-in FAILED: the key agent holds no certificate. Run the setup script again, it says what to do.'
         '  exit /b 1'
         ')'
+        'exit /b 0'
+        ':check'
+        "ssh-add -L 2>nul | findstr /r /c:`"-cert-v01@openssh.com .* $TelimaticCertComment`" | call `"$Exe`" ssh needs-renewal - --expires-in 1s >nul 2>nul"
+        'if errorlevel 2 exit /b 1'
+        'if errorlevel 1 exit /b 0'
+        'exit /b 1'
     ) -join "`r`n") + "`r`n"
 }
 
@@ -906,14 +923,16 @@ function Test-TelimaticLoginCmdOurs([string]$Path) {
     return ((Test-Path -LiteralPath $Path) -and [IO.File]::ReadAllText($Path).Contains($TelimaticLoginCmdMark))
 }
 
+# Returns $false when there is one that is not ours.
 function Install-TelimaticLoginCmd([string]$Exe, [string]$Username) {
     $path = Get-TelimaticLoginCmdPath
     if ((Test-Path -LiteralPath $path) -and -not (Test-TelimaticLoginCmdOurs $path)) {
-        Write-Host "NOTE: $path exists and is not ours, so it was not changed."
-        return
+        Write-Host "NOTE: $path exists and is not ours, so it was not changed, and ssh gets no lines that need it."
+        return $false
     }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
     [IO.File]::WriteAllText($path, (Get-TelimaticLoginCmdText $Exe $Username))
+    return $true
 }
 
 function Uninstall-TelimaticLoginCmd {
@@ -1075,24 +1094,40 @@ function Invoke-TelimaticLogin([string]$Exe, [string]$Username, [string]$ServerN
     }
     $settings = Get-TelimaticOwnSshSettings $config
     $own = @($settings.Users | Where-Object { $_ -cne $cert.User })
-    $matchForm = Install-TelimaticSignedInConfig $config $cert.User $settings.LeftOut
-    Install-TelimaticLoginCmd $Exe $cert.User
+    # The command first: the lines in the ssh config call it. Without it, the username goes before the @.
+    $matchForm = $false
+    $at = "$($cert.User)@"
+    if (Install-TelimaticLoginCmd $Exe $cert.User) {
+        $matchForm = Install-TelimaticSignedInConfig $config $cert.User $settings.LeftOut
+        $at = ''
+    }
     $next = Get-TelimaticLoginCmdPath
     if (Test-TelimaticPathHas $env:Path (Split-Path -Parent $next)) { $next = 'telimatic-login' }
     Write-Host ''
     Write-Host "DONE. You are signed in. Your username on our servers is '$($cert.User)'."
     $shown = '<server>'
     if ($ServerName) { $shown = $ServerName -replace '\.telimatic\.internal$', '' }
-    if ($shown -match '\.(oci|aws)$') { Write-Host "  Log in      : ssh $shown" } else { Write-Host "  Log in      : ssh $shown.telimatic.internal" }
-    Write-Host '                The short name works too, without .telimatic.internal: ssh <name>.oci, ssh <name>.aws'
+    if ($at -or (Get-TelimaticSshSetting $config $shown 'hostname') -ine "$shown.telimatic.internal") { $shown = "$shown.telimatic.internal" }
+    Write-Host "  Log in      : ssh $at$shown"
+    if (-not $at) {
+        Write-Host '                The short name works too, without .telimatic.internal: ssh <name>.<region>.oci'
+        Write-Host '                Every name <x>.<y>.oci or <x>.<y>.aws now goes to our servers. To keep one of your own,'
+        Write-Host "                add a Host line for it to $config and run this again."
+    }
     Write-Host '  Also for    : scp, git over ssh, VS Code Remote-SSH, and a jump:'
-    Write-Host '                ssh -J <server>.telimatic.internal <server>.telimatic.internal'
-    if ($own.Count -gt 0) {
-        $while = if ($matchForm) { 'While the certificate is in the agent' } else { 'From now on' }
+    Write-Host "                ssh -J $at<server>.telimatic.internal $at<server>.telimatic.internal"
+    $left = @($settings.LeftOut -split ' !' | Where-Object { $_ })
+    if ($left.Count -gt 0 -and -not $at) {
+        $more = if ($left.Count -gt 5) { " and $($left.Count - 5) more" } else { '' }
+        Write-Host '  Not changed : your own ssh config or known_hosts has these names, so they go where they went before:'
+        Write-Host "                $(@($left | Select-Object -First 5) -join ' ')$more. If one of them is our server, type its full name."
+    }
+    if ($own.Count -gt 0 -and -not $at) {
+        $while = if ($matchForm) { 'While the certificate is valid' } else { 'From now on' }
         Write-Host "  Changed     : your own ssh config logs in to our servers as $($own -join ' '). $while, ssh"
         Write-Host "                uses $($cert.User). For the old one, write $($own[0])@ before the server's name."
     }
-    Write-Host "  Until       : $($cert.End). After that ssh says 'Permission denied (publickey)'."
+    Write-Host "  Until       : $($cert.End). After that ssh uses your own settings again, as before this sign-in."
     Write-Host "  Then run    : $next"
     if ($cert.Before -gt 4) {
         Write-Host "  WARNING     : your key agent offers $($cert.Before) other keys before the certificate, and a server stops"
@@ -1155,7 +1190,7 @@ function Write-TelimaticPlan($Cert, [string]$Mode, [string]$Location, [string]$S
     else {
         Write-Host '  5. sign-in       : a browser opens: choose your @telimatic.com Google account. No question is asked here.'
         Write-Host '                     Then, only when it worked: lines for your username into the block above, which'
-        Write-Host "                     hold while the certificate is in the agent, and telimatic-login.cmd into $(if ($onWindows) { Get-TelimaticStepHome } else { 'the step folder' })"
+        Write-Host "                     hold while the certificate is valid, and telimatic-login.cmd into $(if ($onWindows) { Get-TelimaticStepHome } else { 'the step folder' })"
         Write-Host '                     (the next certificate, after 16 hours).'
     }
     if ($onWindows -and -not $SkipLogin) {

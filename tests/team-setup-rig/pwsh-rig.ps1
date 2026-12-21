@@ -173,16 +173,16 @@ try {
     # --- the username line in the block: written, kept by a later run with no name, taken out again
     [IO.File]::WriteAllText($sc, "Host a`n    User al`n")
     [void](Install-TelimaticSshConfig $sc 'jsmith')
-    $held = 'exec "ssh-add -l 2>nul | findstr /r /c:telimatic-ssh.*-CERT"'
-    $short = "Host *.oci *.aws`n    HostName %h.telimatic.internal`n    StrictHostKeyChecking yes`n"
-    $withUser = $block.Replace("`nHost *`n", "`n${short}Match host *.telimatic.internal $held`n    User jsmith`nMatch host *.telimatic.internal user jsmith $held`n    IdentitiesOnly no`nHost *`n")
+    $held = 'exec "cd /d %%LOCALAPPDATA%%\Programs\step 2>nul && .\telimatic-login.cmd --check >nul 2>nul"'
+    $short = "Host *.*.oci *.*.aws`n    HostName %h.telimatic.internal`n    StrictHostKeyChecking yes`n    CanonicalizeHostname yes`n    CanonicalizeMaxDots 1`n"
+    $withUser = $block.Replace("`nHost *`n", "`n${short}Match !canonical host *.telimatic.internal $held`n    User jsmith`nMatch !canonical host *.telimatic.internal user jsmith $held`n    IdentitiesOnly no`nHost *`n")
     $plain = $block.Replace("`nHost *`n", "`n    User jsmith`n    IdentitiesOnly no`n$short    User jsmith`n    IdentitiesOnly no`nHost *`n")
     Check ([IO.File]::ReadAllText($sc) -ceq ($withUser + "Host a`n    User al`n")) "the username goes into the block`n$([IO.File]::ReadAllText($sc))"
     Check ((Install-TelimaticSshConfig $sc) -eq 'done' -and (Get-TelimaticSshConfigUser $sc) -ceq 'jsmith') 'a later run with no name keeps it'
     [void](Install-TelimaticSshConfig $sc 'kim')
     Check ([IO.File]::ReadAllText($sc) -ceq ($withUser.Replace('jsmith', 'kim') + "Host a`n    User al`n")) 'another name replaces it, once'
     [void](Install-TelimaticSshConfig $sc 'jsmith' $false ' !db1.x.oci')
-    Check ([IO.File]::ReadAllText($sc).Contains("Host *.oci *.aws !db1.x.oci`n") -and (Install-TelimaticSshConfig $sc) -eq 'done') 'a short name of the person is left out, and a later run keeps that'
+    Check ([IO.File]::ReadAllText($sc).Contains("Host *.*.oci *.*.aws !db1.x.oci`n") -and (Install-TelimaticSshConfig $sc) -eq 'done') 'a short name of the person is left out, and a later run keeps that'
     [void](Install-TelimaticSshConfig $sc 'jsmith' $true)
     Check ([IO.File]::ReadAllText($sc) -ceq ($plain + "Host a`n    User al`n") -and (Install-TelimaticSshConfig $sc) -eq 'done') 'the plain form has no Match line, and a later run keeps it'
     Uninstall-TelimaticSshConfig $sc
@@ -212,36 +212,40 @@ if ($all -notmatch '--principal jsmith( |$)') {
 }
 if ($env:FAKE_AGENT_REFUSES) { [Console]::Error.WriteLine('x SSH Agent: agent refused operation'); exit 0 }
 $name = 'jsmith'; if ($env:FAKE_CERT_NAME) { $name = $env:FAKE_CERT_NAME }
+$time = '20300101080000:20300102000000'; if ($env:FAKE_CERT_TIME) { $time = $env:FAKE_CERT_TIME }
 $k = Join-Path $env:FAKE_LOG_DIR 'key'; Remove-Item "$k*" -Force -ErrorAction SilentlyContinue
 $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
 & ssh-keygen -q -t ecdsa -N $empty -C telimatic-ssh -f $k; if ($LASTEXITCODE) { exit 98 }
-& ssh-keygen -q -s $k -I jsmith@example.org -n $name -V 20300101080000:20300102000000 "$k.pub"; if ($LASTEXITCODE) { exit 98 }
+& ssh-keygen -q -s $k -I jsmith@example.org -n $name -V $time "$k.pub"; if ($LASTEXITCODE) { exit 98 }
 & ssh-add -q $k; exit $LASTEXITCODE
 '@)
         if (Test-TelimaticOnWindows) {
             $exe = Join-Path $fb 'step.cmd'
-            [IO.File]::WriteAllText($exe, "@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0fake-step.ps1`" %*`r`n")
+            # The end time of a certificate is the real step's answer (CI installs it first: RIG_REAL_STEP).
+            [IO.File]::WriteAllText($exe, "@if `"%~2`"==`"needs-renewal`" goto real`r`n@powershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0fake-step.ps1`" %*`r`n@exit /b`r`n:real`r`n@`"%RIG_REAL_STEP%`" %*`r`n")
         } else {
             $exe = Join-Path $fb 'step'
             [IO.File]::WriteAllText($exe, "#!/bin/sh`nexec pwsh -NoProfile -File '$fb/fake-step.ps1' `"`$@`"`n")
             & chmod 755 $exe
         }
         $keep = @{}
-        foreach ($n in 'HOME', 'SSH_AUTH_SOCK', 'TZ', 'FAKE_LOG_DIR', 'FAKE_LOGIN_SAYS', 'FAKE_CA_HEALTH_RC', 'FAKE_AGENT_REFUSES', 'FAKE_CERT_NAME') { $keep[$n] = [Environment]::GetEnvironmentVariable($n) }
+        foreach ($n in 'HOME', 'SSH_AUTH_SOCK', 'TZ', 'LOCALAPPDATA', 'FAKE_LOG_DIR', 'FAKE_LOGIN_SAYS', 'FAKE_CA_HEALTH_RC', 'FAKE_AGENT_REFUSES', 'FAKE_CERT_NAME', 'FAKE_CERT_TIME') { $keep[$n] = [Environment]::GetEnvironmentVariable($n) }
         function Start-LoginCase([string]$Name) {
             $d = Join-Path $tmp $Name
             New-Item -ItemType Directory -Force -Path (Join-Path $d '.ssh') | Out-Null
-            $env:FAKE_LOG_DIR = $d; $env:FAKE_LOGIN_SAYS = ''; $env:FAKE_CA_HEALTH_RC = '0'; $env:FAKE_AGENT_REFUSES = ''; $env:FAKE_CERT_NAME = ''
-            # The functions ask these two for their paths; here they answer inside the case's folder.
+            $env:FAKE_LOG_DIR = $d; $env:FAKE_LOGIN_SAYS = ''; $env:FAKE_CA_HEALTH_RC = '0'; $env:FAKE_AGENT_REFUSES = ''; $env:FAKE_CERT_NAME = ''; $env:FAKE_CERT_TIME = ''
+            # The functions ask these two for their paths; here they answer inside the case's folder. The
+            # exec line of the ssh config finds telimatic-login.cmd under LOCALAPPDATA.
             $script:caseDir = $d
+            $env:LOCALAPPDATA = $d
             Clear-RigAgent
         }
         function Clear-RigAgent { $ErrorActionPreference = 'Continue'; & ssh-add -D *> $null }
         function Get-TelimaticKnownHostsPath { return (Join-Path $script:caseDir '.ssh/known_hosts') }
-        function Get-TelimaticStepHome { return (Join-Path $script:caseDir 'stephome') }
+        function Get-TelimaticStepHome { return (Join-Path $script:caseDir 'Programs\step') }
         function Get-RigLogins { $f = Join-Path $script:caseDir 'logins'; if (Test-Path $f) { return @([IO.File]::ReadAllLines($f)) }; return @() }
         # 'Continue' in this function only: under 'Stop', 5.1 makes a program's stderr line an error.
-        function Invoke-RigCmd([string]$Path) { $ErrorActionPreference = 'Continue'; return ((& cmd /c $Path 2>&1 | ForEach-Object { "$_" }) -join "`n") }
+        function Invoke-RigCmd([string]$Path, [string[]]$Rest = @()) { $ErrorActionPreference = 'Continue'; return ((& cmd /c $Path @Rest 2>&1 | ForEach-Object { "$_" }) -join "`n") }
         # The whole standard output of ssh for one of our names.
         function Get-RigSshOutput([string]$Config) { $ErrorActionPreference = 'Continue'; return (@(& ssh -G -F $Config host1.telimatic.internal 2>$null) -join "`n") }
         # Runs the sign-in: @{ Ok; Text }.
@@ -256,7 +260,7 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
                 if (((& ssh-agent -s -a $env:SSH_AUTH_SOCK) -join ' ') -match 'SSH_AGENT_PID=(\d+)') { $agentPid = $Matches[1] }
             }
             $first = 'ssh login --provisioner google --comment telimatic-ssh'
-            Start-LoginCase 'login-new'
+            Start-LoginCase 'login new'     # a space, as in "C:\Users\John Doe"
             $r = Invoke-RigLogin
             $logins = @(Get-RigLogins)
             Check ($r.Ok -eq $true -and $logins.Count -eq 2 -and $logins[0] -ceq $first -and $logins[1] -ceq "$first --principal jsmith") "with no username: one sign-in with no name, one with the name the CA told: $($logins -join ' | ')`n$($r.Text)"
@@ -276,8 +280,19 @@ $empty = '""'; if ($PSVersionTable.PSVersion.Major -ge 7) { $empty = '' }
                 $want = Get-RigSshOutput $noExec
                 $got = Get-RigSshOutput $config
                 Check ($want -match '(?m)^user jsmith$' -and $got -ceq $want) "with the certificate in the agent, the exec line writes nothing on ssh's standard output`n$(@($got -split "`n" | Where-Object { ($want -split "`n") -cnotcontains $_ }) -join "`n")"
+                $o = Invoke-RigCmd (Get-TelimaticLoginCmdPath) @('--check')
+                Check ($LASTEXITCODE -eq 0 -and $o -eq '') "telimatic-login.cmd --check: exit 0 and not a word with a valid certificate`n$o"
                 Clear-RigAgent
                 Check ((Get-TelimaticSshSetting $config 'host1.telimatic.internal' 'user') -cne 'jsmith') 'ssh -G with no certificate: the username is gone again'
+                $strict = Join-Path $script:caseDir 'strict'
+                [IO.File]::WriteAllLines($strict, [string[]](Get-TelimaticSshConfigBlock ''))
+                Check ((Get-RigSshOutput $config) -ceq (Get-RigSshOutput $strict)) 'with no certificate, ssh prints what the strict block alone gives: nothing more on its standard output'
+                $env:FAKE_CERT_TIME = '20200101080000:20200102000000'
+                [void](Invoke-RigCmd $exe @('ssh', 'login', '--principal', 'jsmith', '--comment', 'telimatic-ssh'))
+                $env:FAKE_CERT_TIME = ''
+                $o = Invoke-RigCmd (Get-TelimaticLoginCmdPath) @('--check')
+                Check ($LASTEXITCODE -eq 1 -and (Get-TelimaticSshSetting $config 'host1.telimatic.internal' 'user') -cne 'jsmith' -and ((& ssh-add -l 2>$null) -join ' ') -match 'telimatic-ssh') "a certificate that has ended but is still in the agent counts as none: --check exit 1, not the username`n$o"
+                Clear-RigAgent
                 $cmd = Get-TelimaticLoginCmdPath
                 $o = Invoke-RigCmd $cmd
                 Check ($LASTEXITCODE -eq 0 -and (Get-TelimaticSshSetting $config 'host1.telimatic.internal' 'user') -ceq 'jsmith') "telimatic-login.cmd signs in again`n$o"

@@ -72,27 +72,39 @@ To check it later, or to let the script do the proof (macOS and Linux):
 `curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --host <server>`.
 The last line says that all is in place, or which part failed.
 
-**Short names.** `ssh <name>.oci` and `ssh <name>.aws` work without `.telimatic.internal` (also in scp,
-rsync, git, VS Code). A short name for which your own config already sets a `HostName` keeps it.
+**Short names.** `ssh <name>.<region>.oci` and `ssh <name>.<region>.aws` work without `.telimatic.internal`
+(also in scp, rsync, git, VS Code). Every name of that form now goes to `<name>.telimatic.internal`,
+except a name that your own `~/.ssh/config` or `known_hosts` already has: the run names those
+("Not changed"), and they go where they went before. `.aws` is also a public top-level domain. To keep
+another name of your own, add a `Host` line for it to `~/.ssh/config` and run the script again. With
+WARP off, ssh says `Could not resolve hostname <name>.telimatic.internal`. Your own lines for our full
+names (`Host *.oci.telimatic.internal`) hold for a short name too: ssh reads the file a second time
+under the full name. Only a value that one of your own lines for every host (`Host *`) sets wins
+there, because ssh keeps the first value it reads.
 
 **The next day.** The certificate lasts 16 hours. After that, `ssh <server>` in a terminal on a Mac or
 on Linux opens the browser by itself, once, and then logs in. It opens **no** browser when no person
 waits at a terminal: with `BatchMode`, in ansible or cron, in VS Code and other programs with
-windows, in a session on another computer, and when you type another username (`ssh ubuntu@<server>`). There, and
+windows, in a session on another computer, and when you type another username (`ssh ubuntu@<server>`).
+A program that gives ssh a terminal counts as a person: VS Code Remote-SSH with
+`"remote.SSH.useLocalServer": false`, and VS Code's own terminal. There, and
 always on Windows, run `telimatic-login` first (the last lines of step 5 print it with its folder
-when a new terminal is needed). Of several ssh at the same time only one opens a browser. After a
-sign-in that did not work, ssh does not ask again for 1 minute (for 1 hour when nobody answered the
-browser); `telimatic-login` tries at once. `TELIMATIC_LOGIN_AUTO=no` in the environment turns the automatic
+when a new terminal is needed). Of several ssh at the same time only one opens a browser; when the
+other one does not end the sign-in in 150 seconds (Ctrl-Z stopped it), ssh says so and goes on with your
+own settings. After a sign-in that did not work, ssh does not ask again for 1 minute. When nobody answered
+the browser, it opens none again until you ran `telimatic-login` (a program that runs ssh in a terminal
+at night must not open one each hour). `telimatic-login` tries at once. `TELIMATIC_LOGIN_AUTO=no` in the environment turns the automatic
 start off. scp, rsync, git over ssh, VS Code Remote-SSH and a jump (`ssh -J <server> <server>`)
-use the same certificate. GitHub does not.
+use the same certificate. GitHub does not. Each ssh to one of our names starts one more small program
+(measured with `ssh -G`: 29 ms with no block, 110 ms with the block and a certificate): a person does
+not feel it; an ansible run from a laptop with thousands of ssh starts does.
 
 **What changes in your ssh.** Only logins to `*.telimatic.internal` and the short names, and only while
 a valid certificate is in your key agent: `ssh <server>` then uses your username on our servers and the key agent
 of your terminal, also when your own config says `User ubuntu` or names another agent. With
 another name before the `@`, and when you have no certificate, your own settings and keys work as
-before. (Your own `Host *.oci.telimatic.internal` lines do not hold for a short name: ssh compares
-them with the name you type.) On Windows the agent keeps the certificate after its 16 hours, so
-there `ssh <server>` uses the new username until you remove it. `--uninstall` takes the lines out.
+before. On Windows the agent keeps the certificate after its 16 hours; there `telimatic-login.cmd --check`
+reads its end time, and after it your own settings hold again. `--uninstall` takes the lines out.
 
 **If you are stuck:**
 
@@ -103,6 +115,7 @@ there `ssh <server>` uses the new username until you remove it. `--uninstall` ta
 | "no key agent in this terminal", or "cannot hold a certificate" | The 1Password agent cannot hold one. On a Mac: `export SSH_AUTH_SOCK="$(launchctl getenv SSH_AUTH_SOCK)"`, then run the line again; take the line that sets `SSH_AUTH_SOCK` out of `~/.zshrc`. On Linux: `eval "$(ssh-agent)"` (this terminal only), then run the line again. On Windows the script prints the steps. |
 | "Permission denied (publickey)" the next day | Run `telimatic-login`. |
 | "the last sign-in did not work, so ssh goes on with your own settings" | Run `telimatic-login`: it tries at once and shows the reason. |
+| "Could not resolve hostname <name>.telimatic.internal" | Turn on WARP. Is it a name of your own, not ours? Add a `Host` line for it to `~/.ssh/config`, then run the script again. |
 | "Permission denied (publickey)" right after `DONE` | You have no account on that server: ask. |
 | "Too many authentication failures" | Your agent offers too many other keys first. Run `ssh-add -D`, then `telimatic-login`. On Windows `ssh-add -D` removes the keys from the agent for good: keep the key files. |
 | "Host key verification failed" | Stop and report it. Do not remove the check. |
@@ -140,13 +153,13 @@ and prints them before it changes anything:
    knows the name.) Before the browser opens it puts a throw-away certificate into the key agent and
    takes it out again, because 1Password's agent cannot hold one. **Only after a certificate was read
    back** it puts `telimatic-login` into `~/.local/bin` and adds to the block of part 4: the short names
-   (`HostName %h.telimatic.internal`), and one `Match host ... user ... exec "telimatic-login --auto"` part.
+   (`HostName %h.telimatic.internal`), and one `Match !canonical host ... user ... exec "telimatic-login --auto"` part.
    ssh runs that command at each login to one of our names. With a valid certificate in the agent it
    says yes, and ssh uses `User <username>`, `IdentityAgent SSH_AUTH_SOCK` and `IdentitiesOnly no`;
    else it signs in when a person waits (above), or says no, and ssh reads on in the person's own config.
    It asks the login server only for a new certificate, with a limit of 2 seconds, so a stopped login
-   server does not stop ssh. On Windows the command only looks into the agent (`ssh-add -l`), and
-   `telimatic-login.cmd` is beside `step.exe`. With `--host <server>` (`-Server`) the run
+   server does not stop ssh. On Windows the command is `telimatic-login.cmd --check` (beside `step.exe`):
+   it gives `step ssh needs-renewal` the certificate from the agent, writes nothing, and opens no browser. With `--host <server>` (`-Server`) the run
    ends with one real login to it. An outside person gives `--user ext-<name>` (`-User`), which signs
    in through `google-outside`.
 
