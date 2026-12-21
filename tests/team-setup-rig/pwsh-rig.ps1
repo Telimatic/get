@@ -10,7 +10,9 @@
 # known_hosts (added once, after the person's lines, and taken out again); the ~/.ssh/config
 # block (at the top, once, moved back to the top, a broken one refused, CRLF kept); a download that is not the
 # pinned archive installs nothing; with -WindowsZip, the real archive passes its pin and unpacks
-# step.exe. Then it runs the whole script: -Show exits 0 and changes nothing; on a non-Windows
+# step.exe; the sign-in (a fake step that refuses as the CA's template does, the real ssh-keygen):
+# the username comes from the refusal, goes into the ssh config, and telimatic-login.cmd is written.
+# Then it runs the whole script: -Show exits 0 and changes nothing; on a non-Windows
 # OS any other mode stops with an error and no change; and neither `irm | iex` nor the
 # scriptblock form closes the PowerShell session (the script never calls exit).
 # The Windows-only parts (the certificate stores, the user PATH in the registry, the ssh-agent
@@ -55,15 +57,11 @@ try {
     # --- the provisioner rule (services/ssh-ca/templates)
     Check ((Get-TelimaticProvisioner 'sam') -eq 'google') 'a staff username signs in through google'
     Check ((Get-TelimaticProvisioner 'ext-jdoe') -eq 'google-outside') 'an ext- username signs in through google-outside'
-    $refused = $false
-    try { Test-TelimaticLoginInput 'sam@example.org' 'Sam' } catch { $refused = $true }
-    Check $refused 'an upper-case username is refused'
-    $refused = $false
-    try { Test-TelimaticLoginInput 'sam@example.org' '' } catch { $refused = $true }
-    Check $refused 'an email with no username is refused'
-    $refused = $false
-    try { Test-TelimaticLoginInput 'sam@example.org' '-oproxycommand' } catch { $refused = $true }
-    Check $refused 'a username that starts with - is refused'
+    foreach ($bad in 'Sam', '-oproxycommand', 'sam@example.org') {
+        $refused = $false
+        try { Test-TelimaticLoginInput $bad } catch { $refused = $true }
+        Check $refused "'$bad' is refused as a username"
+    }
 
     # --- the PEM step trusts is the role's certificate
     $rolePem = ([IO.File]::ReadAllText($roleCert)) -replace "`r`n", "`n"
@@ -119,7 +117,7 @@ try {
     # lines; a second call changes nothing; a block further down is moved to the top; a broken block
     # stops with the file unchanged; a CRLF file stays CRLF; the uninstall leaves the person's lines.
     # The expected block is written out here, not read from the script.
-    $block = "# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>`nHost *.telimatic.internal`n    StrictHostKeyChecking yes`nHost *`n# <<< telimatic-setup <<<`n"
+    $block = "# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>`nHost *.telimatic.internal`n    StrictHostKeyChecking yes`n    IdentitiesOnly no`nHost *`n# <<< telimatic-setup <<<`n"
     $sc = Join-Path (Join-Path $tmp 'sc-home') 'config'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $sc) | Out-Null
     [IO.File]::WriteAllText($sc, "Host *`n    StrictHostKeyChecking no")
@@ -172,6 +170,89 @@ try {
     Check ([IO.File]::ReadAllText($sc2) -ceq $block) 'a new ssh config holds the block only'
     Check ((Split-Path -Leaf (Get-TelimaticSshConfigPath)) -eq 'config' -and (Split-Path -Parent (Get-TelimaticSshConfigPath)) -eq (Split-Path -Parent (Get-TelimaticKnownHostsPath))) 'the ssh config is beside known_hosts'
 
+    # --- the username line in the block: written, kept by a later run with no name, taken out again
+    [IO.File]::WriteAllText($sc, "Host a`n    User al`n")
+    [void](Install-TelimaticSshConfig $sc 'jsmith')
+    $withUser = $block.Replace("    IdentitiesOnly no`n", "    IdentitiesOnly no`n    User jsmith`n")
+    Check ([IO.File]::ReadAllText($sc) -ceq ($withUser + "Host a`n    User al`n")) "the username goes into the block`n$([IO.File]::ReadAllText($sc))"
+    Check ((Install-TelimaticSshConfig $sc) -eq 'done' -and (Get-TelimaticSshConfigUser $sc) -ceq 'jsmith') 'a later run with no name keeps it'
+    [void](Install-TelimaticSshConfig $sc 'kim')
+    Check ([IO.File]::ReadAllText($sc) -ceq ($withUser.Replace('jsmith', 'kim') + "Host a`n    User al`n")) 'another name replaces it, once'
+    Uninstall-TelimaticSshConfig $sc
+    Check ([IO.File]::ReadAllText($sc) -ceq "Host a`n    User al`n") 'the uninstall takes the username out with the block'
+
+    # --- the sign-in: the username comes from the login server's refusal
+    Check ((Get-TelimaticToldUser 'google signs only the one principal jsmith for this account (step ssh login --principal jsmith).') -ceq 'jsmith') 'the username is read from the refusal'
+    Check ((Get-TelimaticToldUser 'this Google account is not on the people list (inventory users).') -ceq '') 'another refusal names no username'
+    $cmdText = Get-TelimaticLoginCmdText 'C:\Users\a b\step.exe' 'jsmith'
+    Check ($cmdText -cmatch '"C:\\Users\\a b\\step\.exe" ssh login --provisioner google --comment telimatic-ssh --principal jsmith %\*\r\n$' -and $cmdText.StartsWith("@echo off`r`n")) "telimatic-login.cmd runs the same sign-in`n$cmdText"
+    if (-not (Test-TelimaticOnWindows) -and (Get-Command ssh-keygen -ErrorAction SilentlyContinue)) {
+        # A fake step that refuses as the CA's template does, a fake ssh-add over a file, and the
+        # REAL ssh-keygen, which makes the certificate and reads it back.
+        $fb = Join-Path $tmp 'fakebin'
+        New-Item -ItemType Directory -Path $fb | Out-Null
+        [IO.File]::WriteAllText((Join-Path $fb 'step'), @'
+#!/bin/sh
+[ "$1" = ca ] && exit "${FAKE_CA_HEALTH_RC:-0}"
+echo "$*" >> "$FAKE_LOG_DIR/logins"
+[ -z "$FAKE_LOGIN_SAYS" ] || { echo "$FAKE_LOGIN_SAYS" >&2; exit 1; }
+case " $* " in
+  *" --principal jsmith "*)
+    k="$FAKE_LOG_DIR/key"; rm -f "$k"*
+    ssh-keygen -q -t ecdsa -N '' -C telimatic-ssh -f "$k" &&
+      ssh-keygen -q -s "$k" -I jsmith@example.org -n jsmith -V 20300101080000:20300102000000 "$k.pub" || exit 98
+    cat "$k-cert.pub" >> "$FAKE_LOG_DIR/agent" ;;
+  *) echo "The request could not be completed: google signs only the one principal jsmith for this account (step ssh login --principal jsmith)." >&2; exit 1 ;;
+esac
+'@)
+        [IO.File]::WriteAllText((Join-Path $fb 'ssh-add'), "#!/bin/sh`ncat `"`$FAKE_LOG_DIR/agent`" 2>/dev/null || exit 1`n")
+        & chmod 755 (Join-Path $fb 'step') (Join-Path $fb 'ssh-add')
+        $keep = @{}
+        foreach ($n in 'PATH', 'HOME', 'SSH_AUTH_SOCK', 'LOCALAPPDATA', 'TZ', 'FAKE_LOG_DIR', 'FAKE_LOGIN_SAYS', 'FAKE_CA_HEALTH_RC') { $keep[$n] = [Environment]::GetEnvironmentVariable($n) }
+        function Start-LoginCase([string]$Name) {
+            $d = Join-Path $tmp $Name
+            New-Item -ItemType Directory -Force -Path (Join-Path $d '.ssh') | Out-Null
+            $env:HOME = $d; $env:FAKE_LOG_DIR = $d; $env:LOCALAPPDATA = $d; $env:FAKE_LOGIN_SAYS = ''; $env:FAKE_CA_HEALTH_RC = '0'
+            # The functions ask these two for their paths; here they answer inside the case's folder.
+            $script:caseDir = $d
+        }
+        function Get-TelimaticKnownHostsPath { return (Join-Path $script:caseDir '.ssh/known_hosts') }
+        function Get-TelimaticStepHome { return (Join-Path $script:caseDir 'stephome') }
+        try {
+            $env:PATH = $fb + ':' + $env:PATH; $env:SSH_AUTH_SOCK = '/rig/agent'; $env:TZ = 'UTC'
+            $exe = Join-Path $fb 'step'
+            $first = 'ssh login --provisioner google --comment telimatic-ssh'
+            Start-LoginCase 'login-new'
+            $out = @(Invoke-TelimaticLogin $exe '' 6>&1)
+            $text = ($out | ForEach-Object { "$_" }) -join "`n"
+            $logins = @([IO.File]::ReadAllLines((Join-Path $caseDir 'logins')))
+            Check ($out[-1] -eq $true -and $logins.Count -eq 2 -and $logins[0] -ceq $first -and $logins[1] -ceq "$first --principal jsmith") "with no username: one sign-in with no name, one with the name the CA told: $($logins -join ' | ')`n$text"
+            Check ($text -match "Your username on our servers is 'jsmith'" -and $text -match 'Until       : 2030-01-02 00:00:00' -and $text -notmatch 'could not be completed') "it says the username and the end time from the certificate, and shows no error`n$text"
+            Check ((Get-TelimaticSshConfigUser (Get-TelimaticSshConfigPath)) -ceq 'jsmith' -and (Test-TelimaticLoginCmdOurs (Get-TelimaticLoginCmdPath))) 'the username is in the ssh config, telimatic-login.cmd is there'
+            [void](Invoke-TelimaticLogin $exe '' 6>$null)
+            Check (@([IO.File]::ReadAllLines((Join-Path $caseDir 'logins'))).Count -eq 3) 'the second run signs in once'
+            Uninstall-TelimaticLoginCmd
+            Check (-not (Test-Path (Get-TelimaticLoginCmdPath))) 'the uninstall removes telimatic-login.cmd'
+
+            Start-LoginCase 'login-own-user'
+            $own = "Host *.use1.telimatic.internal`n    User ubuntu`n"
+            [IO.File]::WriteAllText((Get-TelimaticSshConfigPath), $own)
+            $text = (@(Invoke-TelimaticLogin $exe '' 6>&1) | ForEach-Object { "$_" }) -join "`n"
+            Check ([IO.File]::ReadAllText((Get-TelimaticSshConfigPath)) -ceq $own -and $text -match "says User ubuntu for our servers") "a User of the person's own for our names stays, and the script says to write jsmith@`n$text"
+
+            Start-LoginCase 'login-refused'
+            $env:FAKE_LOGIN_SAYS = 'The request could not be completed: this Google account is not on the people list (inventory users).'
+            $out = @(Invoke-TelimaticLogin $exe '' 6>&1)
+            $text = ($out | ForEach-Object { "$_" }) -join "`n"
+            Check ($out[-1] -eq $false -and $text -match 'has no login on our servers' -and @([IO.File]::ReadAllLines((Join-Path $caseDir 'logins'))).Count -eq 1 -and -not (Test-Path (Get-TelimaticSshConfigPath))) "an account with no login: it says so, no second browser, no username written`n$text"
+
+            Start-LoginCase 'login-no-warp'
+            $env:FAKE_CA_HEALTH_RC = '1'
+            $out = @(Invoke-TelimaticLogin $exe '' 6>&1)
+            Check ($out[-1] -eq $false -and "$($out[0])" -match 'WARP' -and -not (Test-Path (Join-Path $caseDir 'logins'))) 'the CA not answering: it names WARP and opens no browser'
+        } finally { foreach ($n in $keep.Keys) { [Environment]::SetEnvironmentVariable($n, $keep[$n]) } }
+    } else { Write-Host 'SKIP  the sign-in with a fake step (no ssh-keygen here, or this is Windows)' }
+
     # --- a download that is not the pinned archive installs nothing
     $bad = Join-Path $tmp 'step_windows_0.31.0_amd64.zip'
     [IO.File]::WriteAllText($bad, 'not the step archive')
@@ -216,8 +297,8 @@ try {
     # pwsh itself writes its own files under HOME: what a bare pwsh leaves is the baseline.
     & pwsh -NoProfile -Command '$null' | Out-Null
     $baseline = (@(Get-ChildItem -Force -Recurse $childHome | ForEach-Object FullName) | Sort-Object) -join "`n"
-    $out = & pwsh -NoProfile -File $script -Show -Email 'Jane@Example.org' -User 'ext-jane' 2>&1 | Out-String
-    Check ($LASTEXITCODE -eq 0 -and $out -match 'step ssh login jane@example.org --provisioner google-outside --principal ext-jane' -and $out -match 'nothing was changed') "-Show exits 0, names the sign-in, changes nothing`n$out"
+    $out = & pwsh -NoProfile -File $script -Show 2>&1 | Out-String
+    Check ($LASTEXITCODE -eq 0 -and $out -match 'a browser opens: choose your @telimatic.com Google account' -and $out -match 'nothing was changed') "-Show exits 0, names the sign-in, changes nothing`n$out"
     $now = (@(Get-ChildItem -Force -Recurse $childHome | ForEach-Object FullName) | Sort-Object) -join "`n"
     Check ($now -eq $baseline) "-Show writes nothing in HOME`n$now"
     Check ($out -match '\| Host \*\.telimatic\.internal' -and $out -match '\|     StrictHostKeyChecking yes') "-Show prints the ssh config block it would write`n$out"

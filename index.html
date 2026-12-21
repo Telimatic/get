@@ -147,7 +147,10 @@
     the <code>step</code> CLI, adds our SSH host CA to <code>~/.ssh/known_hosts</code>, puts a short
     block at the top of <code>~/.ssh/config</code> so ssh refuses a <code>*.telimatic.internal</code>
     host whose key our CA did not sign (<code>StrictHostKeyChecking yes</code>), and signs
-    you in for an SSH certificate (16 hours). Turn on WARP first. You do not need the ansible
+    you in for an SSH certificate (16 hours). Turn on WARP first. A browser opens: choose your
+    Google account that ends in <code>@telimatic.com</code>. The first time it opens twice; choose
+    the same account again. You type no username: the script finds it and says it at the end. After
+    16 hours, run <code>telimatic-login</code>. You do not need the ansible
     repository. It is new and not yet run on a real Mac or Windows PC; see the
     <a href="https://github.com/Telimatic/get/blob/main/README.md">README</a>.
   </p>
@@ -162,7 +165,7 @@
     <code>&amp; ([scriptblock]::Create((irm https://get.telimatic.com/setup/telimatic-setup.ps1))) -CaOnly</code>.
   </p>
   <p>Check that each part is in place, and try one login (macOS or Linux; changes nothing):</p>
-  <pre><code>curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --user &lt;username&gt; --host &lt;host&gt;</code></pre>
+  <pre><code>curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --host &lt;host&gt;</code></pre>
   <p>
     The SSH host CA line, to add by hand if you do not run the script:
     <a href="https://get.telimatic.com/ssh/known_hosts">ssh/known_hosts</a>

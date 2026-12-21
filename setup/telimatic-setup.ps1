@@ -31,10 +31,13 @@
          TYPE: an alias of your own (Host b1 / HostName b1.<...>.telimatic.internal) is not
          covered. If ssh still asks the "authenticity of host" question for one of our hosts,
          answer no and report it, and put StrictHostKeyChecking yes in your alias block.
-      5. SIGN-IN. It asks your Telimatic Google email and your username (the `username` of your
-         row in the ansible `users` list; NOT always the part of your email before the @) and
-         runs `step ssh login`. A browser opens for the Google sign-in. An `ext-` username (an
-         outside person) signs in through `google-outside`, any other through `google`.
+      5. SIGN-IN. It runs `step ssh login`. A browser opens: you choose your telimatic.com Google
+         account. It asks you NOTHING else. When the script does not know your username on our
+         servers, it signs in once with no name, the login server answers with your name, and the
+         browser opens a second time. The name goes into the block of part 4 (unless your own
+         config already sets a User for our servers), and telimatic-login.cmd goes beside step.exe:
+         it gets the next certificate, because one lasts 16 hours. An outside person (a username
+         that starts with `ext-`) gives -User, and signs in through `google-outside`.
          step puts the certificate into the Windows OpenSSH agent (the `ssh-agent` service).
          Windows ships that service DISABLED and only an Administrator can turn it on: the
          script prints the one command for that. Run the script itself WITHOUT elevation (an
@@ -42,7 +45,7 @@
          certificate would go to that account); run only the printed command as Administrator.
 
     Options: -Show (print the plan, change nothing), -CaOnly (part 1 only), -Step (parts 2-5),
-    -Uninstall, -NoLogin, -Email <you@telimatic.com>, -User <username>, -Yes (no pause).
+    -Uninstall, -NoLogin, -User <username>, -Yes (no pause). -Email is still accepted and not needed.
     Run it again at any time: a part that is already done says so and changes nothing.
 
     WHAT YOU ARE TRUSTING. This is a PUBLIC certificate, the CA's public half. The private key
@@ -134,14 +137,20 @@ $TelimaticStepCaUrl = 'https://ssh-ca.telimatic.internal'
 $TelimaticHostCaKey = 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBF8JNgZmEjwbuJu/MdTGhrttdvBPYBrquN4NX2dQzn5gU/AR1L3GkuXe6UCehDQaX99a3yBU5Q9B+HSzEsngIlw='
 $TelimaticHostCaLine = "@cert-authority *.telimatic.internal $TelimaticHostCaKey"
 $TelimaticHostCaMark = '# added by telimatic-setup: the Telimatic SSH host CA (get.telimatic.com/setup)'
-# The %USERPROFILE%\.ssh\config block, line by line; the same block as in telimatic-setup.sh.
+# The %USERPROFILE%\.ssh\config block, line by line; the same block as in telimatic-setup.sh, but
+# with no IdentityAgent line: on Windows ssh finds the agent by its named pipe, not by SSH_AUTH_SOCK.
+# With a username, one "User" line goes in after IdentitiesOnly (Get-TelimaticSshConfigBlock).
 $TelimaticSshConfigBlock = @(
     '# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>'
     'Host *.telimatic.internal'
     '    StrictHostKeyChecking yes'
+    '    IdentitiesOnly no'
     'Host *'
     '# <<< telimatic-setup <<<'
 )
+# The certificate's name in the key agent, and the mark in telimatic-login.cmd.
+$TelimaticCertComment = 'telimatic-ssh'
+$TelimaticLoginCmdMark = 'rem written by telimatic-setup (get.telimatic.com/setup): a new SSH certificate for our servers'
 
 function Stop-TelimaticSetup([string]$Message) {
     Write-Host "ERROR: $Message" -ForegroundColor Red
@@ -621,12 +630,31 @@ function Get-TelimaticSshConfigPath {
     return (Join-Path (Split-Path -Parent (Get-TelimaticKnownHostsPath)) 'config')
 }
 
-# "Done" means the file STARTS with the block: a block further down would lose.
-function Test-TelimaticSshConfigDone([string]$Path) {
+# The username in our block of the file, or ''.
+function Get-TelimaticSshConfigUser([string]$Path) {
+    $in = $false
+    foreach ($l in @(Get-TelimaticSshConfigLines $Path)) {
+        if ($l -ceq $TelimaticSshConfigBlock[0]) { $in = $true }
+        elseif ($l -ceq $TelimaticSshConfigBlock[-1]) { $in = $false }
+        elseif ($in -and $l -cmatch '^    User ([a-z0-9_][a-z0-9_-]*)$') { return $Matches[1] }
+    }
+    return ''
+}
+
+function Get-TelimaticSshConfigBlock([string]$Username) {
+    if (-not $Username) { return $TelimaticSshConfigBlock }
+    return @($TelimaticSshConfigBlock[0..($TelimaticSshConfigBlock.Count - 3)]) + "    User $Username" + $TelimaticSshConfigBlock[-2] + $TelimaticSshConfigBlock[-1]
+}
+
+# "Done" means the file STARTS with the block: a block further down would lose. With no $Username,
+# the one that an earlier run wrote stays.
+function Test-TelimaticSshConfigDone([string]$Path, [string]$Username = '') {
     $lines = @(Get-TelimaticSshConfigLines $Path)
-    if ($lines.Count -lt $TelimaticSshConfigBlock.Count) { return $false }
-    for ($i = 0; $i -lt $TelimaticSshConfigBlock.Count; $i++) {
-        if ($lines[$i] -cne $TelimaticSshConfigBlock[$i]) { return $false }
+    if (-not $Username) { $Username = Get-TelimaticSshConfigUser $Path }
+    $block = Get-TelimaticSshConfigBlock $Username
+    if ($lines.Count -lt $block.Count) { return $false }
+    for ($i = 0; $i -lt $block.Count; $i++) {
+        if ($lines[$i] -cne $block[$i]) { return $false }
     }
     return $true
 }
@@ -667,20 +695,47 @@ function Write-TelimaticSshConfig([string]$Path, $Lines) {
 }
 
 # Returns 'done' or 'written'.
-function Install-TelimaticSshConfig([string]$Path) {
+function Install-TelimaticSshConfig([string]$Path, [string]$Username = '') {
     Assert-TelimaticNoStaleCopy $Path
-    if (Test-TelimaticSshConfigDone $Path) {
-        Write-Host "SSH config: the strict host-key block is already at the top of $Path, nothing to do."
+    if (Test-TelimaticSshConfigDone $Path $Username) {
+        if (-not $Username) { Write-Host "SSH config: the strict host-key block is already at the top of $Path, nothing to do." }
         return 'done'
     }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+    $name = $Username
+    if (-not $name) { $name = Get-TelimaticSshConfigUser $Path }
     $others = Get-TelimaticSshConfigOthers $Path
-    Write-TelimaticSshConfig $Path (@($TelimaticSshConfigBlock) + @($others))
-    if (-not (Test-TelimaticSshConfigDone $Path)) {
+    Write-TelimaticSshConfig $Path (@(Get-TelimaticSshConfigBlock $name) + @($others))
+    if (-not (Test-TelimaticSshConfigDone $Path $Username)) {
         Stop-TelimaticSetup "the strict host-key block is not at the top of $Path after it was written."
     }
-    Write-Host "SSH config: added the strict host-key block at the top of $Path (*.telimatic.internal only)."
+    if (-not $Username) { Write-Host "SSH config: added the strict host-key block at the top of $Path (*.telimatic.internal only)." }
     return 'written'
+}
+
+# The User that the person's OWN config (without our block) sets for one of our names, or ''.
+# ssh -G prints what ssh would use and connects nowhere; an empty config gives its own default.
+function Get-TelimaticOwnSshUser([string]$Path) {
+    $ErrorActionPreference = 'Continue'
+    if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) { return '' }
+    $lines = Get-TelimaticSshConfigOthers $Path   # no @() here: it would wrap the array in another one
+    $lines = @($lines)
+    $names = @('host.telimatic.internal')
+    foreach ($l in $lines) {
+        if ($l -match '^\s*Host\s+(.+)$') {
+            $names += @($Matches[1] -split '\s+' | Where-Object { $_ -match 'telimatic\.internal' -and $_ -notmatch '^!' } | ForEach-Object { $_ -replace '[*?]', 'x' })
+        }
+    }
+    $own = [IO.Path]::GetTempFileName(); $none = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllLines($own, [string[]]$lines)
+        foreach ($n in $names) {
+            $u = @(& ssh -G -F $own $n 2>$null | Where-Object { $_ -match '^user ' })[0]
+            $d = @(& ssh -G -F $none $n 2>$null | Where-Object { $_ -match '^user ' })[0]
+            if ($u -and $u -cne $d) { return $u.Substring(5) }
+        }
+    } finally { Remove-Item -LiteralPath $own, $none -Force }
+    return ''
 }
 
 function Uninstall-TelimaticSshConfig([string]$Path) {
@@ -697,24 +752,102 @@ function Uninstall-TelimaticSshConfig([string]$Path) {
 }
 
 # ==========================================================================
-# Part 5: sign in. The principal is your username from the `users` list, never
-# derived from your email; an `ext-` username is an outside person and signs in
-# through `google-outside` (services/ssh-ca/templates in the ansible repository).
+# Part 5: sign in. One certificate carries exactly one name: your username from the `users`
+# list, never derived from your email. A request with no name is refused, and the refusal names
+# the right one ("... signs only the one principal <name> for this account"): that is how this
+# script learns it. An `ext-` username is an outside person and signs in through
+# `google-outside` (services/ssh-ca/templates in the ansible repository).
 # ==========================================================================
 function Get-TelimaticProvisioner([string]$Username) {
     if ($Username.StartsWith('ext-')) { return 'google-outside' }
     return 'google'
 }
 
-function Test-TelimaticLoginInput([string]$Mail, [string]$Username) {
-    if (-not $Mail -and -not $Username) { return }
-    if ($Mail -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { Stop-TelimaticSetup "'$Mail' is not an email address." }
-    if (-not $Username) { Stop-TelimaticSetup 'an email was given but no username: add -User <username>.' }
+function Test-TelimaticLoginInput([string]$Username) {
+    if (-not $Username) { return }
     if ($Username -cnotmatch '^[a-z0-9_][a-z0-9_-]*$') { Stop-TelimaticSetup "'$Username' is not a username (lower-case letters, digits, - and _ only)." }
 }
 
-function Get-TelimaticLoginCommand([string]$Mail, [string]$Username) {
-    return "step ssh login $Mail --provisioner $(Get-TelimaticProvisioner $Username) --principal $Username"
+function Get-TelimaticLoginArgs([string]$Username) {
+    $a = @('ssh', 'login', '--provisioner', (Get-TelimaticProvisioner $Username), '--comment', $TelimaticCertComment)
+    if ($Username) { $a += @('--principal', $Username) }
+    return ,$a
+}
+
+function Get-TelimaticLoginCommand([string]$Username) {
+    return 'step ' + ((Get-TelimaticLoginArgs $Username) -join ' ')
+}
+
+# The username in the CA's refusal, or ''.
+function Get-TelimaticToldUser([string]$Text) {
+    if ($Text -cmatch 'signs only the one principal ([a-z0-9_-]+) for this account') { return $Matches[1] }
+    return ''
+}
+
+# The username and the end time in `ssh-keygen -L` text, or $null.
+function Read-TelimaticCertText([string]$Text) {
+    if ($Text -notmatch '(?m)^\s*Principals:\s*\r?\n\s*(\S+)') { return $null }
+    $name = $Matches[1]
+    $end = ''
+    if ($Text -match '(?m)^\s*Valid: from \S+ to (\S+)') { $end = $Matches[1] -replace 'T', ' ' }
+    return @{ User = $name; End = $end }
+}
+
+# Our certificate in the key agent: @{User; End; Before} (Before: the keys offered ahead of it), or $null.
+function Get-TelimaticCertificate {
+    $ErrorActionPreference = 'Continue'
+    $all = @(& ssh-add -L 2>$null)
+    $at = -1
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        if ($all[$i] -match '^\S+-cert-v01@openssh\.com ' -and $all[$i].TrimEnd().EndsWith(" $TelimaticCertComment")) { $at = $i }
+    }
+    if ($at -lt 0) { return $null }
+    $tmp = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($tmp, $all[$at] + "`n")
+        $cert = Read-TelimaticCertText ((& ssh-keygen -L -f $tmp 2>$null) -join "`n")
+    } finally { Remove-Item -LiteralPath $tmp -Force }
+    if ($cert) { $cert.Before = $at }
+    return $cert
+}
+
+# telimatic-login.cmd: the same sign-in in one word, for the next day. step itself says when a
+# valid certificate is already there, and takes an expired one out of the agent.
+function Get-TelimaticLoginCmdText([string]$Exe, [string]$Username) {
+    return (@(
+        '@echo off'
+        $TelimaticLoginCmdMark
+        "`"$Exe`" ca health >nul 2>nul"
+        'if errorlevel 1 ('
+        '  echo The login server does not answer. Turn on WARP, then run telimatic-login again.'
+        '  exit /b 1'
+        ')'
+        "`"$Exe`" $((Get-TelimaticLoginArgs $Username) -join ' ') %*"
+    ) -join "`r`n") + "`r`n"
+}
+
+function Get-TelimaticLoginCmdPath { return (Join-Path (Get-TelimaticStepHome) 'telimatic-login.cmd') }
+
+function Test-TelimaticLoginCmdOurs([string]$Path) {
+    return ((Test-Path -LiteralPath $Path) -and [IO.File]::ReadAllText($Path).Contains($TelimaticLoginCmdMark))
+}
+
+function Install-TelimaticLoginCmd([string]$Exe, [string]$Username) {
+    $path = Get-TelimaticLoginCmdPath
+    if ((Test-Path -LiteralPath $path) -and -not (Test-TelimaticLoginCmdOurs $path)) {
+        Write-Host "NOTE: $path exists and is not ours, so it was not changed."
+        return
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+    [IO.File]::WriteAllText($path, (Get-TelimaticLoginCmdText $Exe $Username))
+}
+
+function Uninstall-TelimaticLoginCmd {
+    $path = Get-TelimaticLoginCmdPath
+    if (Test-TelimaticLoginCmdOurs $path) {
+        Remove-Item -LiteralPath $path -Force
+        Write-Host 'telimatic-login: removed.'
+    }
 }
 
 # 'ready', 'sock' (SSH_AUTH_SOCK names one), 'start' (the service is there but
@@ -738,16 +871,45 @@ function Enable-TelimaticAgent {
     Write-Host 'Sign-in: the Windows ssh-agent service is on (it starts with Windows from now on).'
 }
 
-function Invoke-TelimaticLogin([string]$Exe, [string]$Mail, [string]$Username) {
-    $cmd = Get-TelimaticLoginCommand $Mail $Username
+# One sign-in: step's words go to the person (without the refusal that names the username) and
+# back to the caller. Returns @{Ok; Text}.
+function Invoke-TelimaticLoginOnce([string]$Exe, [string]$Username) {
+    $ErrorActionPreference = 'Continue'
+    $a = Get-TelimaticLoginArgs $Username
+    $text = New-Object Collections.Generic.List[string]
+    & $Exe @a 2>&1 | ForEach-Object {
+        $line = "$_"
+        $text.Add($line)
+        if ($line -notmatch 'signs only the one principal|Re-run with STEPDEBUG') { Write-Host $line }
+    }
+    return @{ Ok = ($LASTEXITCODE -eq 0); Text = ($text -join "`n") }
+}
+
+function Write-TelimaticLoginFailed([string]$Text) {
+    Write-Host ''
+    Write-Host 'Sign-in FAILED. What to do:'
+    if ($Text -match 'people list|only for an account of the|is not allowed|not authorized|lacked necessary authorization') {
+        Write-Host '  The Google account that you chose has no login on our servers.'
+        Write-Host '  - Do you have more than one Google account? Run this again and choose the one that ends in @telimatic.com.'
+        Write-Host '    (No list to choose from? Open the address above in a private browser window.)'
+        Write-Host '  - It was the right account? Say in #engineering on Slack which address you used.'
+    } elseif ($Text -match 'ssh.?agent' -or $Text -match 'SSH Agent: yes') {
+        Write-Host '  The key agent did not take the certificate. The 1Password SSH agent cannot hold one: turn it off'
+        Write-Host '  (1Password, Settings, Developer), start the Windows ssh-agent service, then run this again.'
+    } else {
+        Write-Host '  - Did the browser open? If not, open the address above by hand, on this same computer.'
+        Write-Host '  - Is WARP on? Then run this again. If it fails again, post the lines above in #engineering on Slack.'
+    }
+}
+
+function Invoke-TelimaticLogin([string]$Exe, [string]$Username) {
     # 'Continue' in this function only: Windows PowerShell 5.1 turns a native command's stderr
     # into a terminating error under 'Stop' when stderr is redirected (step and ssh-add below).
     # Every stop here is Stop-TelimaticSetup's throw, which does not depend on it.
     $ErrorActionPreference = 'Continue'
     & $Exe ca health *> $null
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "Sign-in: $TelimaticStepCaUrl does not answer. Turn on WARP (Cloudflare One), then run:"
-        Write-Host "  $cmd"
+        Write-Host "Sign-in: $TelimaticStepCaUrl does not answer. Turn on WARP (Cloudflare One), then run this script again."
         return $false
     }
     $agent = Get-TelimaticAgentState
@@ -757,42 +919,64 @@ function Invoke-TelimaticLogin([string]$Exe, [string]$Mail, [string]$Username) {
             Write-Host 'Sign-in: the Windows ssh-agent service is off, and only an Administrator can turn it on.'
             Write-Host '  In an Administrator PowerShell, run once:'
             Write-Host '    Set-Service ssh-agent -StartupType Automatic; Start-Service ssh-agent'
-            Write-Host "  Then, in this window: $cmd"
+            Write-Host '  Then run this script again in this window.'
             return $false
         }
     } elseif ($agent -eq 'missing') {
         Write-Host 'Sign-in: the OpenSSH client is not installed. In an Administrator PowerShell, run once:'
         Write-Host '    Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0'
-        Write-Host "  then run this script again, or: $cmd"
+        Write-Host '  Then run this script again.'
         return $false
     }
-    Write-Host "Sign-in: $cmd"
-    Write-Host '  A browser opens for the Google sign-in.'
-    # Out-Host: a native command's output inside a function would otherwise become part of
-    # the function's return value.
-    & $Exe ssh login $Mail --provisioner (Get-TelimaticProvisioner $Username) --principal $Username | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host ''
-        Write-Host "Sign-in FAILED (step exit $LASTEXITCODE). The usual causes:"
-        Write-Host '  - the CA names your real username in its error ("signs only the one principal X"): run again with -User X;'
-        Write-Host '  - the 1Password SSH agent holds the agent pipe, and it cannot hold a certificate.'
+    # A name from an earlier run saves the first of two sign-ins.
+    $config = Get-TelimaticSshConfigPath
+    if (-not $Username) { $Username = Get-TelimaticSshConfigUser $config }
+    Write-Host 'Sign-in: a browser opens. Choose your Google account that ends in @telimatic.com.'
+    Write-Host '  No password for our servers exists, and you do not need to know your username there.'
+    $r = Invoke-TelimaticLoginOnce $Exe $Username
+    if (-not $r.Ok) {
+        $told = Get-TelimaticToldUser $r.Text
+        if ($told -and $told -cne $Username) {
+            Write-Host ''
+            Write-Host "The login server told us your username: '$told'. The browser opens ONE more time."
+            Write-Host 'Choose the same Google account again.'
+            $Username = $told
+            $r = Invoke-TelimaticLoginOnce $Exe $Username
+        }
+    }
+    # Read it back: the agent must now hold the certificate, and the certificate says who we are.
+    $cert = $null
+    if ($r.Ok) { $cert = Get-TelimaticCertificate }
+    if (-not $cert) {
+        Write-TelimaticLoginFailed $r.Text
         return $false
     }
-    # Read it back: the agent must now hold a certificate.
-    $keys = (& ssh-add -l 2>$null) -join "`n"
-    if ($keys -notmatch '-CERT\)') {
-        Write-Host "Sign-in: step finished, but 'ssh-add -l' lists no certificate. See docs/runbooks/ssh-certificates.md in the ansible repository."
-        return $false
+    $own = Get-TelimaticOwnSshUser $config
+    if (-not $own -or $own -ceq $cert.User) { [void](Install-TelimaticSshConfig $config $cert.User); $own = '' }
+    Install-TelimaticLoginCmd $Exe $cert.User
+    $next = Get-TelimaticLoginCmdPath
+    if (Test-TelimaticPathHas $env:Path (Split-Path -Parent $next)) { $next = 'telimatic-login' }
+    Write-Host ''
+    Write-Host "DONE. You are signed in. Your username on our servers is '$($cert.User)'."
+    if ($own) {
+        Write-Host "  Log in      : ssh $($cert.User)@<server>.telimatic.internal"
+        Write-Host "                Always write '$($cert.User)@': your own .ssh\config says User $own for our servers."
+    } else { Write-Host '  Log in      : ssh <server>.telimatic.internal' }
+    Write-Host '  Also for    : scp, git over ssh, VS Code Remote-SSH, and a jump (ssh -J <server> <server>).'
+    Write-Host "  Until       : $($cert.End). After that ssh says 'Permission denied (publickey)'."
+    Write-Host "  Then run    : $next"
+    if ($cert.Before -gt 4) {
+        Write-Host "  WARNING     : your key agent offers $($cert.Before) other keys before the certificate, and a server stops"
+        Write-Host "                after 3 to 6 tries ('Too many authentication failures'). If you see that, run"
+        Write-Host "                ssh-add -D (on Windows it REMOVES the keys from the agent: keep your key files), then $next."
     }
-    Write-Host 'Sign-in: done. The SSH agent holds your certificate. Log in with:'
-    Write-Host "  ssh $Username@<host>.telimatic.internal"
     return $true
 }
 
 # ==========================================================================
 # The plan: what each part would change, printed by -Show and before any change.
 # ==========================================================================
-function Write-TelimaticPlan($Cert, [string]$Mode, [string]$Location, [string]$StepExe, [string]$Mail, [string]$Username, [bool]$SkipLogin) {
+function Write-TelimaticPlan($Cert, [string]$Mode, [string]$Location, [string]$StepExe, [bool]$SkipLogin) {
     $onWindows = Test-TelimaticOnWindows
     Write-Host 'What this script does on this machine:'
     if ($Mode -ne 'step') {
@@ -834,9 +1018,11 @@ function Write-TelimaticPlan($Cert, [string]$Mode, [string]$Location, [string]$S
     Write-Host '                     to one of our hosts, add StrictHostKeyChecking yes to that alias. If ssh still asks'
     Write-Host '                     "authenticity of host" for one of our hosts, answer no and report it.'
     if ($SkipLogin) { Write-Host '  5. sign-in       : skipped.' }
-    elseif ($Mail) { Write-Host "  5. sign-in       : $(Get-TelimaticLoginCommand $Mail $Username)  (a browser opens)" }
-    elseif ($Mode -eq 'show') { Write-Host '  5. sign-in       : ask your email and username, then run step ssh login (a browser opens).' }
-    else { Write-Host '  5. sign-in       : skipped (no email given).' }
+    else {
+        Write-Host '  5. sign-in       : a browser opens: choose your @telimatic.com Google account. No question is asked here.'
+        Write-Host "                     Then: your username into the block above, and telimatic-login.cmd into $(if ($onWindows) { Get-TelimaticStepHome } else { 'the step folder' })"
+        Write-Host '                     (the next certificate, after 16 hours).'
+    }
     if ($onWindows -and -not $SkipLogin) {
         switch (Get-TelimaticAgentState) {
             'start'   { Write-Host "                     ssh-agent service: off; $(if (Test-TelimaticElevated) { 'turn it on (Automatic) and start it.' } else { 'only an Administrator can turn it on; the script prints the command.' })" }
@@ -872,12 +1058,12 @@ function Invoke-TelimaticSetup {
         Write-Host '      in a normal PowerShell; run only the ssh-agent command it prints as Administrator.'
         Write-Host ''
     }
-    $Email = $Email.Trim().ToLowerInvariant()
     $User = $User.Trim()
+    Test-TelimaticLoginInput $User
+    if ($Email) { Write-Host 'NOTE: -Email is not needed any more: you choose your Google account in the browser.'; Write-Host '' }
 
     if ($mode -eq 'show') {
-        Test-TelimaticLoginInput $Email $User
-        Write-TelimaticPlan $cert $mode $location (Find-TelimaticStep) $Email $User ([bool]$NoLogin)
+        Write-TelimaticPlan $cert $mode $location (Find-TelimaticStep) ([bool]$NoLogin)
         Write-Host '-Show: nothing was changed.'
         return
     }
@@ -886,6 +1072,7 @@ function Invoke-TelimaticSetup {
     }
     if ($mode -eq 'uninstall') {
         Uninstall-TelimaticCa $cert $location
+        Uninstall-TelimaticLoginCmd
         $exe = Find-TelimaticStep
         if ($exe) {
             Remove-TelimaticStepConfig (Get-TelimaticStepFiles ((& $exe path) | Select-Object -First 1))
@@ -899,27 +1086,22 @@ function Invoke-TelimaticSetup {
     }
 
     $skipLogin = [bool]$NoLogin -or $mode -eq 'ca-only'
-    if (-not $skipLogin -and -not ($Email -and $User) -and (Test-TelimaticInteractive)) {
-        Write-Host 'Sign-in: the last step gets you an SSH certificate. Press Enter on an empty line to skip it.'
-        if (-not $Email) { $Email = (Read-Host '  Your Telimatic Google email (you@telimatic.com)').Trim().ToLowerInvariant() }
-        if ($Email -and -not $User) {
-            Write-Host '  Your username on our hosts is the `username` of your row in the ansible users list.'
-            Write-Host '  It is not always the part of your email before the @. Ask in #engineering if unsure.'
-            $User = (Read-Host '  Your username').Trim()
-        }
-        Write-Host ''
-    }
-    Test-TelimaticLoginInput $Email $User
-
     $stepExe = ''
     if ($mode -ne 'ca-only') { $stepExe = Find-TelimaticStep }
-    Write-TelimaticPlan $cert $mode $location $stepExe $Email $User $skipLogin
+    Write-TelimaticPlan $cert $mode $location $stepExe $skipLogin
     if (-not $Yes -and (Test-TelimaticInteractive)) {
         [void](Read-Host 'Press Enter to go on, or Ctrl-C to stop')
         Write-Host ''
     }
 
-    if ($mode -ne 'step') { Install-TelimaticCa $cert $location }
+    if ($mode -ne 'step') {
+        Install-TelimaticCa $cert $location
+        # Here, not at the end: the last thing on the screen is how to log in.
+        Write-Host 'Firefox keeps its own trust store and ignores Windows. Set'
+        Write-Host 'security.enterprise_roots.enabled to true in about:config, or import the'
+        Write-Host 'certificate under Settings -> Privacy & Security -> Certificates -> Authorities.'
+        Write-Host ''
+    }
     $loginOk = $true
     if ($mode -ne 'ca-only') {
         if ($stepExe) { Write-Host "step: using $stepExe ($(Get-TelimaticStepVersionLine $stepExe))." }
@@ -930,21 +1112,14 @@ function Invoke-TelimaticSetup {
         [void](Install-TelimaticHostCa (Get-TelimaticKnownHostsPath))
         [void](Install-TelimaticSshConfig (Get-TelimaticSshConfigPath))
         if (-not $skipLogin) {
-            if (-not $Email) {
-                Write-Host 'Sign-in: skipped (no email given). Later, with WARP on:'
-                Write-Host '  step ssh login <you>@telimatic.com --provisioner google --principal <your username>'
-            } elseif ($config -eq 'other') {
+            if ($config -eq 'other') {
                 Write-Host 'Sign-in: skipped, because step''s settings point at another CA. With WARP on, run:'
-                Write-Host "  $(Get-TelimaticLoginCommand $Email $User) --ca-url $TelimaticStepCaUrl --root `"$($files.Root)`""
+                Write-Host "  $(Get-TelimaticLoginCommand $User) --ca-url $TelimaticStepCaUrl --root `"$($files.Root)`""
             } else {
-                $loginOk = Invoke-TelimaticLogin $stepExe $Email $User
+                $loginOk = Invoke-TelimaticLogin $stepExe $User
             }
         }
     }
-    Write-Host ''
-    Write-Host 'Firefox keeps its own trust store and ignores Windows. Set'
-    Write-Host 'security.enterprise_roots.enabled to true in about:config, or import the'
-    Write-Host 'certificate under Settings -> Privacy & Security -> Certificates -> Authorities.'
     if (-not $loginOk) { Stop-TelimaticSetup 'the sign-in did not complete; the lines above say what to do.' }
 }
 
