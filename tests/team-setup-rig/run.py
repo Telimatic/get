@@ -30,8 +30,8 @@ session has no terminal (start_new_session), so no question is asked. It asserts
   - a bad --user value is refused before anything is written;
   - the sign-in asks nothing: the username comes from the login server's refusal (the fake step
     refuses as the CA's template does), then from the certificate, which the real ssh-keygen
-    makes and reads; it goes into the ~/.ssh/config block unless the person's own config sets a
-    User for our names; telimatic-login signs in again;
+    makes and reads; it goes into the ~/.ssh/config block, in lines that hold only while the certificate
+    is in the (real) ssh-agent, so a failed sign-in changes no login; telimatic-login signs in again;
   - part 4's ~/.ssh/config block: it goes at the TOP, above the person's own lines (the REAL
     `ssh -G` on the temporary config then says strict for *.telimatic.internal and the person's
     own value for other names), once; a block further down is moved back up; a broken block stops
@@ -52,12 +52,16 @@ Prints each case; exits 1 on a failure.
 import io
 import json
 import os
+import pty
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -84,48 +88,50 @@ case "$1" in
   ca)      [ "$2" = "health" ] || { echo "fake step: unexpected: $*" >&2; exit 99; }
            exit "${FAKE_CA_HEALTH_RC:-0}" ;;
   ssh)     [ "$2" = "login" ] || { echo "fake step: unexpected: $*" >&2; exit 99; }
+           [ "$3" = "--help" ] && { echo "${FAKE_LOGIN_HELP:---comment=value  --principal=name}"; exit 0; }
            printf '%s\n' "$@" > "$FAKE_LOG_DIR/step-login"
            echo "$*" >> "$FAKE_LOG_DIR/step-logins"
            [ -z "${FAKE_LOGIN_SAYS:-}" ] || { echo "$FAKE_LOGIN_SAYS" >&2; exit 1; }
            # As the CA does (ansible services/ssh-ca/templates/google-ssh.tpl): this Google account
            # has ONE username, and a request with another one, or with none, is refused with it.
-           me="${FAKE_CA_USER:-sam}"; want=""; comment=""
+           me="${FAKE_CA_USER:-sam}"; want=""; comment=""; force=""
            while [ "$#" -gt 0 ]; do
-             case "$1" in --principal) want="$2"; shift ;; --comment) comment="$2"; shift ;; esac
+             case "$1" in --principal) want="$2"; shift ;; --comment) comment="$2"; shift ;; --force) force=1 ;; esac
              shift
            done
+           if [ -z "$force" ] && ssh-add -l 2>/dev/null | grep -q " $comment (.*-CERT)"; then
+             echo "The key is already present in the SSH agent."; exit 0
+           fi
+           # The browser: the address first, then step waits for the person.
+           echo x >> "$FAKE_LOG_DIR/step-visits"
+           echo "Your default web browser has been opened to visit:" >&2; echo "https://google.example/auth" >&2
+           if [ -n "${FAKE_BROWSER_FIFO:-}" ]; then read -r _ < "$FAKE_BROWSER_FIFO"; fi
            if [ "$want" != "$me" ]; then
              echo "The request could not be completed: google signs only the one principal $me for this account (step ssh login --principal $me)." >&2
              echo "Re-run with STEPDEBUG=1 for more info." >&2
              exit 1
            fi
-           [ -z "${FAKE_AGENT_KEEPS_NOTHING:-}" ] || exit 0
-           # A real certificate, made by the real ssh-keygen: the script reads it back.
+           # step's own words when the agent refuses the certificate; it ends with 0 (login.go, v0.31.0).
+           [ -z "${FAKE_AGENT_REFUSES:-}" ] || { echo "x SSH Agent: agent refused operation" >&2; exit 0; }
+           # A real certificate, made by the real ssh-keygen, in the real agent: the script reads it back.
            k="$FAKE_LOG_DIR/key"
            rm -f "$k" "$k.pub" "$k-cert.pub"
            ssh-keygen -q -t ecdsa -N '' -C "$comment" -f "$k" &&
-             ssh-keygen -q -s "$k" -I "$me@example.org" -n "$me" -V 20300101080000:20300102000000 "$k.pub" || exit 98
-           cat "$k-cert.pub" >> "$FAKE_LOG_DIR/agent" ;;
+             ssh-keygen -q -s "$k" -I "$me@example.org" -n "${FAKE_CERT_NAME:-$me}" -V 20300101080000:20300102000000 "$k.pub" || exit 98
+           { ssh-add -q -C "$k" 2>/dev/null || ssh-add -q "$k" 2>/dev/null; } || exit 97 ;;   # -C: the certificate only, as step
   *)       echo "fake step: unexpected: $*" >&2; exit 99 ;;
 esac
 """
 
-# The key agent: the file `agent`, one public key or certificate per line.
-FAKE_SSH_ADD = r"""#!/bin/sh
-a="$FAKE_LOG_DIR/agent"
-[ -s "$a" ] || { echo "The agent has no identities."; exit 1; }
+# An agent that takes no certificate and no key, as 1Password's: ssh-add says so, and lists nothing.
+REFUSING_SSH_ADD = r"""#!/bin/sh
 case "$1" in
-  -L) cat "$a" ;;
-  -l) while read -r type _ comment; do
-        case "$type" in *-cert-v01@openssh.com) echo "256 SHA256:rig $comment (ECDSA-CERT)" ;; *) echo "256 SHA256:rig $comment (ED25519)" ;; esac
-      done < "$a" ;;
-  *)  echo "fake ssh-add: unexpected: $*" >&2; exit 99 ;;
+  -L|-l) echo "The agent has no identities."; exit 1 ;;
+  -d)    exit 1 ;;
+  *)     echo "Could not add identity: agent refused operation" >&2; exit 1 ;;
 esac
 """
 
-# Writes FAKE_CURL_BODY to the -o file and records the URL (the last argument).
-# Writes FAKE_CURL_BODY (a VALID tar.gz holding step_0.31.0/bin/step, a fake step) to the -o
-# file: a script that skipped its SHA-256 stop would unpack and install it.
 FAKE_CURL = r"""#!/bin/sh
 out=""
 while [ "$#" -gt 1 ]; do
@@ -153,6 +159,8 @@ FAKE_SYSCTL = "#!/bin/sh\necho 0\n"
 # it runs the REAL ssh client on the case's own ~/.ssh/config (-F, so neither the box's system
 # file nor root's own config is read). FAKE_SSH_NO_G models an ssh too old for -G.
 FAKE_SSH = r"""#!/bin/sh
+export SHELL=/bin/sh   # ssh runs the block's `exec` line with it, and the case's zsh may not be here
+[ "$1" = "-v" ] && exec "$FAKE_REAL_SSH" "$@"
 if [ "$1" = "-G" ]; then
   printf '%s\n' "$*" >> "$FAKE_LOG_DIR/ssh-G"
   [ -n "${FAKE_SSH_NO_G:-}" ] && { echo "ssh: unknown option -- G" >&2; exit 255; }
@@ -220,7 +228,7 @@ class Case:
         self.tmp = os.path.join(root, "tmp")
         for d in (self.home, self.logs, self.bin, self.tmp):
             os.makedirs(d)
-        fakes = {"ssh-add": FAKE_SSH_ADD, "sysctl": FAKE_SYSCTL, "id": FAKE_ID, "sudo": FAKE_SUDO,
+        fakes = {"sysctl": FAKE_SYSCTL, "id": FAKE_ID, "sudo": FAKE_SUDO,
                  "security": FAKE_SECURITY, "ssh": FAKE_SSH}
         if step:
             fakes["step"] = FAKE_STEP
@@ -252,7 +260,7 @@ class Case:
             "TZ": "UTC",
             "LANG": "C",
             "FAKE_LOG_DIR": self.logs,
-            "SSH_AUTH_SOCK": os.path.join(root, "agent.sock"),
+            "SSH_AUTH_SOCK": self.start_agent(),
             "FAKE_CURL_BODY": archive,
             "FAKE_FP": ROLE_FP,
             "FAKE_REAL_SSH": REAL_SSH,
@@ -261,6 +269,26 @@ class Case:
             self.env["FAKE_SUDO_ALLOW"] = "1"
         if uname:
             self.env["FAKE_UNAME_S"], self.env["FAKE_UNAME_M"] = uname
+
+    def start_agent(self):
+        """The real ssh-agent, empty. In /tmp: a socket's path may have about 104 letters on macOS.
+        ssh-agent goes to the background only when it listens, so there is nothing to wait for."""
+        self.agent_dir = tempfile.mkdtemp(prefix="tsr-", dir="/tmp")
+        sock = os.path.join(self.agent_dir, "a")
+        out = subprocess.run(["ssh-agent", "-s", "-a", sock], capture_output=True, text=True, check=True).stdout
+        self.agent_pid = int(re.search(r"SSH_AGENT_PID=(\d+)", out).group(1))
+        return sock
+
+    def stop(self):
+        try:
+            os.kill(self.agent_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        shutil.rmtree(self.agent_dir, ignore_errors=True)
+
+    def agent(self, *args):
+        return subprocess.run(["ssh-add", *args], env=self.env, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=60).stdout
 
     @staticmethod
     def write_exec(path, body):
@@ -313,6 +341,10 @@ class Case:
 
     def logins(self):
         return self.log("step-logins")
+
+    def visits(self):
+        """How many times a browser opened."""
+        return len(self.log("step-visits"))
 
     def curl_urls(self):
         p = os.path.join(self.logs, "curl-urls")
@@ -388,6 +420,7 @@ def case_step_writes_settings_and_signs_in(root):
          "ssh -G: the username for our servers, and not for another host"),
         (ssh_g(c, "host1.telimatic.internal", "identityagent") == "SSH_AUTH_SOCK",
          "ssh -G: our servers use the agent that holds the certificate"),
+        ("telimatic-setup-test" not in c.agent("-l"), "the throw-away key of the agent test is out again\n" + c.agent("-l")),
         (not any(f.startswith((".zprofile", ".profile", ".bash_profile")) for f in c.files()),
          f"a step already on PATH changes no login file: {c.files()}"),
     ]
@@ -426,19 +459,147 @@ def case_second_login_needs_one_browser(root):
     ]
 
 
-def case_own_user_stays(root):
-    """A person's own config that already sets a User for one of our names is not changed (other
-    logins use it); the script says to write the username before the @."""
+OWN_CONFIG = ("Include {inc}\nMatch host *.east.telimatic.internal\n    User ubuntu\nHost *\n"
+              "    IdentityAgent /somewhere/1password.sock\n    IdentitiesOnly yes\n")
+
+
+def own_config(c):
+    """A person's config with a User for our names in a Match block and in an included file, and
+    another key agent for every host. Returns what ssh makes of it for two of our names."""
+    inc = write_home(c, ".ssh/more", "Host web*.example.telimatic.internal\n    User admin\n")
+    write_home(c, ".ssh/config", OWN_CONFIG.format(inc=inc))
+    return own_view(c)
+
+
+def own_view(c):
+    out = []
+    for name in ("db1.east.telimatic.internal", "web1.example.telimatic.internal", "other.example.org"):
+        g = ssh_config_of(c, name)
+        out.append({k: g.get(k) for k in ("user", "identityagent", "identitiesonly", "identityfile", "proxyjump")})
+    return out
+
+
+def case_own_settings_come_back(root):
+    """The User and agent lines hold only while the certificate is in the agent. Without one, ssh uses
+    what the person's own config says, so an old key in another agent works as before."""
     c = Case(root)
-    own = "Host *.use1.telimatic.internal\n    User ubuntu\nHost *\n    IdentityAgent /somewhere/1password.sock\n    IdentitiesOnly yes\n"
-    write_home(c, ".ssh/config", own)
+    before = own_config(c)
     r = c.run("--step", FAKE_CA_USER="jsmith")
+    during = own_view(c)
+    old_name = ssh_config_of(c, "ubuntu@db1.east.telimatic.internal")
+    c.agent("-D")
+    after = own_view(c)
     return [
-        (r.returncode == 0 and c.read(".ssh/config").decode() == SSH_CONFIG_BLOCK + own, "the block has no User line, their lines stay\n" + c.read(".ssh/config").decode()),
-        ("own ~/.ssh/config says User ubuntu" in r.stdout and "ssh jsmith@<server>" in r.stdout, "it says to write jsmith@\n" + r.stdout),
-        ((ssh_g(c, "web1.use1.telimatic.internal", "identityagent"), ssh_g(c, "web1.use1.telimatic.internal", "identitiesonly")) == ("SSH_AUTH_SOCK", "no"),
-         "ssh -G: another agent and IdentitiesOnly do not hide the certificate from our servers"),
-        (ssh_g(c, "other.example.org", "identityagent") == "/somewhere/1password.sock", "ssh -G: other hosts keep their agent"),
+        ([b["user"] for b in before[:2]] == ["ubuntu", "admin"] and before[0]["identityagent"] == "/somewhere/1password.sock",
+         f"control: the person's own config counts for our names: {before}"),
+        (r.returncode == 0 and [(d["user"], d["identityagent"], d["identitiesonly"]) for d in during[:2]] == [("jsmith", "SSH_AUTH_SOCK", "no")] * 2,
+         f"ssh -G with the certificate: our username and the agent that holds it: {during}\n" + out_of(r)),
+        ((old_name["user"], old_name["identityagent"], old_name["identitiesonly"]) == ("ubuntu", "/somewhere/1password.sock", "yes"),
+         "ssh ubuntu@<server> with the certificate: the person's own agent and keys, so the old login works"),
+        (during[2] == before[2], f"another host keeps every own setting: {during[2]}"),
+        (after == before, f"ssh -G with no certificate: the person's own settings again: {after}"),
+        ("your own ssh config logs in to our servers as admin ubuntu" in r.stdout and "write admin@" in r.stdout
+         and "not those of /somewhere/1password.sock" in r.stdout, "the change is said in words, with both own usernames\n" + r.stdout),
+        ("ssh <server>.telimatic.internal" in r.stdout and "jsmith@<server>" not in r.stdout,
+         "the command to log in is right as printed: no username needed\n" + r.stdout),
+    ]
+
+
+def case_failed_sign_in_changes_no_login(root):
+    checks = []
+    for args, env in [(("--no-login",), {}), ((), {"FAKE_LOGIN_SAYS": "refused"}), ((), {"FAKE_CA_HEALTH_RC": "1"}),
+                      ((), {"FAKE_AGENT_REFUSES": "1"}), ((), {"SSH_AUTH_SOCK": ""})]:
+        c = Case(os.path.join(root, str(len(checks))))
+        before = own_config(c)
+        r = c.run("--step", *args, FAKE_CA_USER="sam", **env)
+        text = c.read(".ssh/config").decode()
+        checks.append((own_view(c) == before and text == SSH_CONFIG_BLOCK + OWN_CONFIG.format(inc=os.path.join(c.home, ".ssh/more")),
+                       f"no certificate ({args or env}): username, agent and keys as before; only the strict host-key lines are new\n{text}\n" + out_of(r)))
+        checks.append((r.returncode == (0 if args else 1), f"and exit {r.returncode}"))
+    return checks
+
+
+def case_certificate_names_are_checked(root):
+    """The username in the certificate goes into a script and into the ssh config: any other form stops."""
+    checks = []
+    for name in ('a;touch$IFS$HOME/PWNED;#', 'a"b', "-oProxyCommand", "Sam", "a$(id)"):
+        c = Case(os.path.join(root, str(len(checks))))
+        r = c.run("--step", "--user", "sam", FAKE_CERT_NAME=name)
+        checks.append((r.returncode == 1 and "unexpected username" in r.stderr and c.read(".ssh/config").decode() == SSH_CONFIG_BLOCK
+                       and not os.path.exists(os.path.join(c.home, ".local/bin/telimatic-login")),
+                       f"a certificate for {name!r}: exit 1, nothing written with it\n" + out_of(r)))
+    return checks
+
+
+def case_agent_that_takes_no_certificate(root):
+    """1Password's agent: found BEFORE the browser, with words that help on this system."""
+    checks = []
+    for uname, want in [(("Darwin", "arm64"), "launchctl getenv SSH_AUTH_SOCK"), (("Linux", "x86_64"), 'eval "$(ssh-agent)"')]:
+        c = Case(os.path.join(root, uname[0]), uname=uname)
+        c.write_exec(os.path.join(c.bin, "ssh-add"), REFUSING_SSH_ADD)
+        r = c.run("--step", "--user", "sam")
+        checks.append((r.returncode == 1 and c.visits() == 0 and c.logins() == [] and "cannot hold a certificate" in r.stdout and want in r.stdout,
+                       f"{uname[0]}: no browser opens, exit 1, says {want!r}\n" + out_of(r)))
+    c = Case(os.path.join(root, "later"))
+    c.run("--step", "--user", "sam")
+    c.agent("-D")
+    p = subprocess.run([os.path.join(c.home, ".local/bin/telimatic-login")], env=dict(c.env, FAKE_AGENT_REFUSES="1"),
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+    checks.append((p.returncode == 1 and "Sign-in FAILED" in p.stdout, "telimatic-login: no certificate after the sign-in is exit 1\n" + out_of(p)))
+    return checks
+
+
+def case_address_is_shown_while_step_waits(root):
+    """On a real terminal, as a person runs it: "Press Enter" is asked, and the address of the sign-in is
+    on the screen WHILE step waits for the browser. The browser answers only after the address was read."""
+    c = Case(root)
+    fifo = os.path.join(root, "browser")
+    os.mkfifo(fifo)
+    pid, tty = pty.fork()
+    if pid == 0:
+        os.execvpe("bash", ["bash", c.script, "--step", "--user", "sam"], dict(c.env, FAKE_BROWSER_FIFO=fifo))
+    seen, sent, answered, end = b"", False, False, time.monotonic() + 120
+    while time.monotonic() < end:
+        if not select.select([tty], [], [], 1)[0]:
+            continue
+        try:
+            data = os.read(tty, 4096)
+        except OSError:      # Linux: the other side is closed
+            break
+        if not data:
+            break
+        seen += data
+        if not sent and b"Press Enter" in seen:
+            sent = True
+            os.write(tty, b"\n")
+        if not answered and b"https://google.example/auth" in seen:
+            answered = True
+            with open(fifo, "w") as f:
+                f.write("done\n")
+    if not answered:
+        os.kill(pid, signal.SIGKILL)
+    rc = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    return [(sent and answered and rc == 0 and b"DONE. You are signed in" in seen,
+             f"the address is shown before step ends, then DONE (exit {rc})\n" + seen.decode(errors="replace"))]
+
+
+def case_step_too_old(root):
+    """A step with no `ssh login --comment` (before 0.26.2) is left alone; the pinned one goes beside it."""
+    c = Case(root)
+    r = c.run("--show", FAKE_LOGIN_HELP="--principal=name")
+    return [(r.returncode == 0 and "too old" in r.stdout and "download step_" in r.stdout, "the plan says so and names the download\n" + out_of(r))]
+
+
+def case_host_proves_a_login(root):
+    c = Case(root)
+    ok = c.run("--step", "--host", "host1.example", FAKE_CA_USER="jsmith")
+    argv = c.log("ssh-argv")
+    denied = c.run("--step", "--host", "host1.example", FAKE_CA_USER="jsmith", FAKE_SSH_MODE="denied")
+    return [
+        (ok.returncode == 0 and "6. login         : ok" in ok.stdout and "ssh host1.example.telimatic.internal" in ok.stdout,
+         "--host with a sign-in: one login at the end, exit 0\n" + out_of(ok)),
+        ("jsmith@host1.example.telimatic.internal" in argv and "BatchMode=yes" in argv and "StrictHostKeyChecking=yes" in argv, f"as the username of the certificate: {argv}"),
+        (denied.returncode == 1 and "refused the login" in denied.stdout, "a server that refuses: exit 1\n" + out_of(denied)),
     ]
 
 
@@ -446,8 +607,10 @@ def case_many_keys_warned(root):
     checks = []
     for n in (4, 5):
         c = Case(os.path.join(root, str(n)))
-        with open(os.path.join(c.logs, "agent"), "w") as f:
-            f.writelines(f"ssh-ed25519 AAAA{i} other key {i}\n" for i in range(n))
+        for i in range(n):
+            k = os.path.join(root, f"k{n}{i}")
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", k], check=True, stdin=subprocess.DEVNULL)
+            c.agent("-q", k)
         r = c.run("--step", "--user", "sam")
         checks.append((r.returncode == 0 and ("Too many authentication failures" in r.stdout) == (n > 4),
                        f"{n} keys before the certificate: {'a' if n > 4 else 'no'} warning\n" + out_of(r)))
@@ -458,28 +621,27 @@ def case_login_command(root):
     """telimatic-login, the command for the next day: the same sign-in, once, with no question."""
     c = Case(root)
     c.run("--step", FAKE_CA_USER="jsmith")
-    n = len(c.logins())
     path = os.path.join(c.home, ".local/bin/telimatic-login")
     if not os.path.exists(path):
         return [(False, "the sign-in did not write ~/.local/bin/telimatic-login")]
 
     def call(*args, **env):
-        return subprocess.run([path, *args], env=dict(c.env, FAKE_CA_USER="jsmith", **env), capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=120)
-    have = call()
-    after_have = c.logins()[n:]
-    force = call("--force")
-    after_force = c.logins()[n:]
-    os.remove(os.path.join(c.logs, "agent"))
-    down = call(FAKE_CA_HEALTH_RC="1")
-    after_down = c.logins()[n:]
-    new = call()
+        n = c.visits()
+        p = subprocess.run([path, *args], env=dict(c.env, FAKE_CA_USER="jsmith", **env), capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=120)
+        return p, c.visits() - n
+    have, v_have = call()
+    force, v_force = call("--force")
+    c.agent("-D")
+    down, v_down = call(FAKE_CA_HEALTH_RC="1")
+    new, v_new = call()
     r = c.run("--uninstall")
     return [
-        (have.returncode == 0 and "signed in already" in have.stdout and after_have == [], f"with a certificate it opens no browser: {after_have}\n" + out_of(have)),
-        (force.returncode == 0 and after_force == [FIRST_LOGIN.replace(" --comment", " --principal jsmith --comment") + " --force"], f"--force signs in again: {after_force}"),
-        (down.returncode == 1 and "WARP" in down.stdout and after_down == after_force, "the CA not answering: exit 1, WARP named, no sign-in\n" + out_of(down)),
-        (new.returncode == 0 and len(c.logins()) == n + 2, f"with no certificate it signs in once: {c.logins()[n:]}\n" + out_of(new)),
+        (have.returncode == 0 and v_have == 0 and "already present" in have.stdout, "with a certificate it opens no browser\n" + out_of(have)),
+        (force.returncode == 0 and v_force == 1, f"--force signs in again ({v_force})\n" + out_of(force)),
+        (down.returncode == 1 and "WARP" in down.stdout and v_down == 0, "the CA not answering: exit 1, WARP named, no browser\n" + out_of(down)),
+        (new.returncode == 0 and v_new == 1, f"with no certificate it signs in once ({v_new})\n" + out_of(new)),
+        (c.logins()[-1] == FIRST_LOGIN.replace(" --comment", " --principal jsmith --comment"), f"as the same username: {c.logins()[-1]}"),
         (not os.path.exists(path), "--uninstall removes it\n" + out_of(r)),
     ]
 
@@ -543,10 +705,10 @@ def case_login_failure_fails(root):
     against step-ca 0.30.2 with the production template, 2026-12-21)."""
     checks = []
     for says, env, want in [
-            ("The request could not be completed: this Google account is not on the people list (inventory users).", {}, "has no login on our servers"),
+            ("The request could not be completed: this Google account is not on the people list (inventory users).", {}, "--user ext-<your name>"),
             ("The request lacked necessary authorization to be completed. Please see the certificate authority logs for more info.", {}, "has no login on our servers"),
             ("something else", {}, "Did the browser open?"),
-            ("", {"FAKE_AGENT_KEEPS_NOTHING": "1"}, "Sign-in FAILED"),
+            ("", {"FAKE_AGENT_REFUSES": "1"}, "The key agent of this terminal did not take the certificate"),
             ("", {"SSH_AUTH_SOCK": ""}, "no key agent in this terminal")]:
         c = Case(os.path.join(root, str(len(checks))))
         r = c.run("--step", "--user", "sam", FAKE_LOGIN_SAYS=says, **env)
@@ -798,18 +960,22 @@ def case_uninstall_host_ca(root):
 SSH_CONFIG_BLOCK = ("# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>\n"
                     "Host *.telimatic.internal\n"
                     "    StrictHostKeyChecking yes\n"
-                    "    IdentityAgent SSH_AUTH_SOCK\n"
-                    "    IdentitiesOnly no\n"
                     "Host *\n"
                     "# <<< telimatic-setup <<<\n")
 
 
-def ssh_g(c, name, key="stricthostkeychecking"):
-    """What the REAL ssh would use for NAME with the case's ~/.ssh/config: the value of KEY."""
+def ssh_config_of(c, name):
+    """All that the REAL ssh would use for NAME with the case's ~/.ssh/config and key agent.
+    ssh runs the block's `exec` line with $SHELL, so that is a shell that is here."""
     cfg = os.path.join(c.home, ".ssh/config")
     out = subprocess.run([REAL_SSH, "-G", "-F", cfg if os.path.exists(cfg) else "/dev/null", name],
-                         capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60).stdout
-    return dict(l.split(" ", 1) for l in out.splitlines() if " " in l).get(key)
+                         env=dict(c.env, SHELL="/bin/sh"), capture_output=True, text=True,
+                         stdin=subprocess.DEVNULL, timeout=60).stdout
+    return dict(l.split(" ", 1) for l in out.splitlines() if " " in l)
+
+
+def ssh_g(c, name, key="stricthostkeychecking"):
+    return ssh_config_of(c, name).get(key)
 
 
 def write_home(c, rel, text, mode=0o600):
@@ -1056,7 +1222,7 @@ def case_verify_settings_without_step(root):
 
 def case_host_needs_verify_and_a_host_name(root):
     checks = []
-    for args, why in [(["--step", "--host", "host1.example"], "--host without --verify"),
+    for args, why in [(["--step", "--no-login", "--host", "host1.example"], "--host with no sign-in and no --verify"),
                       (["--verify", "--host", "host1;id"], "a --host value that is not a host name"),
                       (["--verify", "--host", "-oProxyCommand=id"], "a --host value that starts with -"),
                       (["--verify", "--user", "Sam", "--host", "host1"], "a --user value with upper case"),
@@ -1102,8 +1268,7 @@ def case_static_pins_agree(root):
         (f'HOST_CA_MARK="{HOST_CA_MARK}"' in sh and f"$TelimaticHostCaMark = '{HOST_CA_MARK}'" in ps1,
          "both scripts write the same comment line above it"),
         (ssh_config_block_sh(sh) == SSH_CONFIG_BLOCK, "the .sh writes the ~/.ssh/config block this rig expects"),
-        (ssh_config_block_ps1(ps1) == SSH_CONFIG_BLOCK.replace("    IdentityAgent SSH_AUTH_SOCK\n", ""),
-         "the .ps1 writes the same block, without the IdentityAgent line (Windows ssh finds the agent by its pipe)"),
+        (ssh_config_block_ps1(ps1) == SSH_CONFIG_BLOCK, "the .ps1 writes the same block"),
     ]
 
 
@@ -1111,7 +1276,7 @@ def ssh_config_block_sh(sh):
     # The block the .sh writes, built from its three constants as bash builds SSH_CONFIG_BLOCK.
     b = re.search(r'^SSH_CONFIG_BEGIN="([^"]+)"$', sh, re.M)
     e = re.search(r'^SSH_CONFIG_END="([^"]+)"$', sh, re.M)
-    body = re.search(r'^SSH_CONFIG_BODY="(.*?)"$', sh, re.M | re.S)
+    body = re.search(r'^SSH_CONFIG_STRICT="(.*?)"$', sh, re.M | re.S)
     if not (b and e and body):
         return None
     return b.group(1) + "\n" + body.group(1) + "\nHost *\n" + e.group(1) + "\n"
@@ -1156,7 +1321,9 @@ CASES = [case_show_writes_nothing, case_show_names_the_pinned_archive, case_step
          case_outside_person_uses_google_outside, case_second_run_changes_nothing, case_other_ca_left_alone,
          case_ca_unreachable_fails, case_login_failure_fails, case_checksum_mismatch_installs_nothing,
          case_path_line_goes_in_once, case_bad_input_refused, case_old_email_option_still_runs,
-         case_wrong_username_is_corrected, case_second_login_needs_one_browser, case_own_user_stays, case_many_keys_warned,
+         case_wrong_username_is_corrected, case_second_login_needs_one_browser, case_own_settings_come_back,
+         case_failed_sign_in_changes_no_login, case_certificate_names_are_checked, case_agent_that_takes_no_certificate,
+         case_address_is_shown_while_step_waits, case_step_too_old, case_host_proves_a_login, case_many_keys_warned,
          case_login_command, case_login_command_not_ours, case_macos_trust_refused,
          case_macos_trust_ok, case_macos_present_untrusted, case_macos_uninstall_removes_trust,
          case_under_sudo_skips_step, case_uninstall_step_settings, case_own_step_at_other_version_is_replaced,
@@ -1171,6 +1338,14 @@ CASES = [case_show_writes_nothing, case_show_names_the_pinned_archive, case_step
 
 def main():
     cases = CASES + ([case_network] if "--network" in sys.argv[1:] else [])
+    try:
+        return run_cases(cases)
+    finally:
+        for c in CASES_MADE:
+            c.stop()
+
+
+def run_cases(cases):
     failed = total = 0
     with tempfile.TemporaryDirectory(prefix="team-setup-rig-") as tmp:
         for fn in cases:

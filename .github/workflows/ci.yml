@@ -111,3 +111,46 @@ jobs:
         run: |
           command -v pwsh
           python3 tests/team-setup-rig/run.py
+
+  # The same rig on the systems that people have: /bin/bash 3.2, the BSD tools and Apple's ssh on a Mac;
+  # Windows PowerShell 5.1, Windows OpenSSH and its ssh-agent service on Windows. The runners are
+  # thrown away, so the whole script also runs there for real, without the sign-in (it needs a person).
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: versions
+        run: sw_vers; /bin/bash --version | head -1; ssh -V
+      - name: team-setup rig with the Mac's own bash and ssh
+        run: PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" python3 tests/team-setup-rig/run.py
+      - name: the real step for a Mac, its settings, the SSH parts, and back
+        run: |
+          /bin/bash setup/telimatic-setup.sh --step --no-login --yes
+          "$HOME/.local/bin/step" version
+          head -5 "$HOME/.ssh/config"
+          /bin/bash setup/telimatic-setup.sh --uninstall --yes
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - name: versions, and the ssh-agent service on
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          (Get-Command ssh).Source
+          Set-Service ssh-agent -StartupType Manual
+          Start-Service ssh-agent
+      - name: rig on Windows PowerShell 5.1 with Windows ssh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/team-setup-rig/pwsh-rig.ps1
+      - name: the whole script without the sign-in, and back
+        timeout-minutes: 5
+        run: |
+          $s = [scriptblock]::Create([IO.File]::ReadAllText("$PWD\setup\telimatic-setup.ps1"))
+          & $s -Yes -NoLogin
+          Get-Content "$HOME\.ssh\config" -TotalCount 5
+          & $s -Uninstall -Yes

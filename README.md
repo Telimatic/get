@@ -58,30 +58,40 @@ that too when `certutil` is installed.
 **For a person (this is all you need):**
 
 1. Turn on WARP (Cloudflare One).
-2. On your own computer, in a terminal, run the line for your system. On a Mac or on Linux:
+2. On your own computer (not in a remote or dev container: it has no browser), in a terminal, run the line for your system. On a Mac or on Linux:
    `curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash`. On Windows, in a normal
    PowerShell: `irm https://get.telimatic.com/setup/telimatic-setup.ps1 | iex`.
 3. Press Enter once. Type the password of your computer if it asks. On a Mac, allow the change in
    the window that opens.
 4. A browser opens. Choose your Google account that ends in **@telimatic.com**. The first time the
    browser opens **twice**: choose the same account again. You do not type a username.
-5. The last lines say `DONE`, your username on our servers, and how to log in:
-   `ssh <server>.telimatic.internal`.
+5. The last lines say `DONE`, your username on our servers, and the exact command to log in. Run
+   that command for one server you may use. This is the proof that it works.
 
-The certificate lasts 16 hours. After that ssh says "Permission denied (publickey)". Then run
-`telimatic-login` (the last lines of step 5 print it with its folder when a new terminal is needed).
-scp, rsync, git over ssh, VS Code Remote-SSH and a jump (`ssh -J <server> <server>`) use the same
-certificate. GitHub does not.
+To check it later, or to let the script do the proof (macOS and Linux):
+`curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --host <server>`.
+The last line says that all is in place, or which part failed.
+
+The certificate lasts 16 hours. Then run `telimatic-login` for the next one (the last lines of step 5
+print it with its folder when a new terminal is needed). scp, rsync, git over ssh, VS Code Remote-SSH
+and a jump (`ssh -J <server> <server>`) use the same certificate. GitHub does not.
+
+**What changes in your ssh.** Only logins to `*.telimatic.internal`, and only while the certificate
+is in your key agent: `ssh <server>` then uses your username on our servers and the key agent of your
+terminal, also when your own config says `User ubuntu` or names another agent. With another name before the
+`@` (`ssh ubuntu@<server>`), and when you have no certificate, your own settings and keys work as
+before. On Windows the agent keeps the certificate after its 16 hours, so there `ssh <server>` uses the
+new username until you remove it. `--uninstall` takes the lines out.
 
 **If you are stuck:**
 
 | You see | Do |
 |---|---|
 | "does not answer. Turn on WARP" | Turn on WARP, then run the same line again. |
-| "The Google account that you chose has no login on our servers" | Run it again and choose your @telimatic.com account. With two of them, try the other one. |
-| "no key agent in this terminal", or the agent did not take the certificate | Run `eval "$(ssh-agent)"` in that terminal, then run the line again. The 1Password agent cannot hold a certificate. |
+| "The Google account that you chose has no login on our servers" | Run it again and choose your @telimatic.com account. With two of them, try the other one. An outside person: run it with `--user ext-<name>`. |
+| "no key agent in this terminal", or "cannot hold a certificate" | The 1Password agent cannot hold one. On a Mac: `export SSH_AUTH_SOCK="$(launchctl getenv SSH_AUTH_SOCK)"`, then run the line again; take the line that sets `SSH_AUTH_SOCK` out of `~/.zshrc`. On Linux: `eval "$(ssh-agent)"` (this terminal only), then run the line again. On Windows the script prints the steps. |
 | "Permission denied (publickey)" the next day | Run `telimatic-login`. |
-| "Permission denied (publickey)" right after `DONE` | Write your username: `ssh <username>@<server>.telimatic.internal`. If it stays, you have no account on that server: ask. |
+| "Permission denied (publickey)" right after `DONE` | You have no account on that server: ask. |
 | "Too many authentication failures" | Your agent offers too many other keys first. Run `ssh-add -D`, then `telimatic-login`. On Windows `ssh-add -D` removes the keys from the agent for good: keep the key files. |
 | "Host key verification failed" | Stop and report it. Do not remove the check. |
 
@@ -110,18 +120,20 @@ and prints them before it changes anything:
    alias block (`--verify` names each such alias). If ssh still asks the "authenticity of host"
    question for one of our hosts, answer no and report it. A `~/.ssh/config` the script may not
    write (a read-only link) is left as it is, and the script prints the lines to add by hand.
-   For our names the block also says `IdentityAgent SSH_AUTH_SOCK` (not on Windows) and
-   `IdentitiesOnly no`: a config that sends every host to another key agent (1Password's) or that
-   offers only named keys would hide the certificate.
 5. It runs `step ssh login`. The sign-in needs a row in the ansible `users` list; a person with
    no row runs the CA part only. The script asks for no email and no username. The login server
    signs one username per Google account and refuses every other request, and its refusal names the
    right one: so the script signs in with no name, reads the name in the answer, and signs in once
    more with it. (A Google token works once, so this costs a second browser window; a later run
-   knows the name.) Then it writes `User <username>` into the block, unless the person's own config
-   already sets a `User` for one of our names, and puts `telimatic-login` into `~/.local/bin`
-   (`telimatic-login.cmd` beside `step.exe` on Windows). An outside person gives
-   `--user ext-<name>` (`-User`), which signs in through `google-outside`.
+   knows the name.) Before the browser opens it puts a throw-away certificate into the key agent and
+   takes it out again, because 1Password's agent cannot hold one. **Only after a certificate was read
+   back** it adds two `Match ... exec` parts to the block of part 4: ssh runs `ssh-add -l` at each login to one of
+   our names, and only while our certificate is there it uses `User <username>`, and for that
+   username `IdentityAgent SSH_AUTH_SOCK` (not on Windows) and `IdentitiesOnly no`. A sign-in that
+   fails or is stopped adds nothing. It also puts `telimatic-login` into `~/.local/bin`
+   (`telimatic-login.cmd` beside `step.exe` on Windows). With `--host <server>` (`-Server`) the run
+   ends with one real login to it. An outside person gives `--user ext-<name>` (`-User`), which signs
+   in through `google-outside`.
 
 ```sh
 curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash                  # everything
@@ -150,7 +162,8 @@ irm https://get.telimatic.com/setup/telimatic-setup.ps1 | iex
   (`bin/team-setup`, ansible#1699) and moved here; the ansible copy is removed, and its runbooks
   link here. Change the scripts here only.
 - **Tests:** `tests/team-setup-rig/run.py` (moved from ansible; CI runs it) runs the `.sh` on a
-  temporary HOME with a fake `step` (it refuses as the login server does and makes a real certificate with `ssh-keygen`), and fake `curl`, `sudo`, `ssh-add`, `uname` and macOS `security` (and the
+  temporary HOME with a fake `step` (it refuses as the login server does and makes a real certificate with `ssh-keygen`), a real
+  `ssh-agent`, and fake `curl`, `sudo`, `uname` and macOS `security` (and the
   real `ssh -G` on the temporary `~/.ssh/config`, to prove the block wins over the lines below it), checks
   the static pins (one step version in both scripts, the `.ps1` ASCII only and with no `exit`), and
   runs `tests/team-setup-rig/pwsh-rig.ps1` on the `.ps1` when `pwsh` is on PATH. `--network` also
@@ -259,7 +272,7 @@ domain-joined PC — is putting the certificate back.
 | `setup/telimatic-setup.sh` and `.ps1` on a real Mac or a real Windows PC | **NO.** Only the rig in `tests/team-setup-rig` (fakes) and `pwsh` 7.4 on Linux. |
 | `setup/telimatic-setup.sh` end to end on Linux, against a real host | yes, 2026-12-13: a clean `ubuntu:24.04` container with no ansible checkout, a normal user with sudo, WARP. The script on stdin (the `curl \| bash` shape) installed the CA (`curl https://ssh-ca.telimatic.internal` went from a TLS error to 200), the real step 0.31.0 (pin matched), its settings (`step ca health`: ok) and the host CA line. ssh (batch mode, strict host-key checking) to one production host went from "Host key verification failed" to "Permission denied (publickey)" (host key accepted; no certificate offered). Controls: a wrong CA key in the same line, and the line removed by `--uninstall`, both gave "Host key verification failed" again. `--verify --host` named the missing sign-in and the refused login, exit 1. |
 | The `~/.ssh/config` block (StrictHostKeyChecking yes) on Linux, against a real host | yes, 2026-12-14, same clean-container shape, ssh with a real terminal (no batch mode). Installed: "Permission denied (publickey)" (host key accepted, no question). A wrong CA key with the block: "Host key verification failed", no question. Control, the same wrong key without the block: ssh asked "Are you sure you want to continue connecting". `ssh -G` (the container's system file included) said `true` for a `*.telimatic.internal` name and `ask` for another name; after `--uninstall`, `ask` again. |
-| The sign-in, end to end, with a stand-in for Google | yes, 2026-12-21, in containers: the real `step` 0.31.0, the real step-ca 0.30.2 with our production template, a real sshd, and a local OpenID server as Google. A new user on zsh ran the script on stdin, pressed Enter once and typed no name: two browser visits, a certificate for the username of the template's list, then `ssh`, `scp`, `rsync`, `git push` over ssh and `ssh -J` worked with no username typed. Also: an account outside the domain, an account not on the list, a config with another `User` and another agent, seven keys in the agent (sshd refused with "Too many authentication failures", and the printed fix worked), no agent, the login server not answering, `telimatic-login`, `--uninstall`. |
+| The sign-in, end to end, with a stand-in for Google | yes, 2026-12-21, in containers: the real `step` 0.31.0, a real login server with the same rules, a real sshd, and a local OpenID server as Google. A new user on zsh ran the script on stdin, pressed Enter once and typed no name: two browser visits, a certificate for the username of the template's list, then `ssh`, `scp`, `rsync`, `git push` over ssh and `ssh -J` worked with no username typed. Also: an account outside the domain, an account not on the list, a config with another `User` and another agent, seven keys in the agent (sshd refused with "Too many authentication failures", and the printed fix worked), no agent, the login server not answering, `telimatic-login`, `--uninstall`. |
 | The `.sh` on bash 3.2 (the version macOS ships) | yes, 2026-12-21: the whole rig in a `bash:3.2` container. |
 | A sign-in with a real Google account | **NO.** It needs a person and a browser. |
 
