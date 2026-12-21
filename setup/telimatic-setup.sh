@@ -175,7 +175,8 @@ HOST_CA_MARK="# added by telimatic-setup: the Telimatic SSH host CA (get.telimat
 #     terminal, it opens the browser for the next one. Else it answers no, and your own settings,
 #     keys and agent hold for our servers, as if these lines were not there. With another name before the
 #     @ (`ssh ubuntu@<server>`) ssh does not run it: "user" lists your name here and your name there.
-#     "!canonical": not again in that second reading.
+#     ssh runs it in both of its readings of the file (a short name; an alias of yours when your own lines
+#     canonicalize names): telimatic-login asks and speaks only once for one ssh.
 #   * User: your username on our servers, so `ssh <server>` needs no name.
 #   * IdentityAgent SSH_AUTH_SOCK, IdentitiesOnly no: a config that sends every host to another agent
 #     (1Password's "IdentityAgent ..."), or that says "IdentitiesOnly yes", would hide the certificate,
@@ -187,7 +188,7 @@ SSH_CONFIG_END="# <<< telimatic-setup <<<"
 SSH_CONFIG_STRICT="Host *.telimatic.internal
     StrictHostKeyChecking yes"
 SSH_CONFIG_SHORT="Host *.*.oci *.*.aws"
-SSH_CONFIG_MATCH="Match !canonical host *.telimatic.internal user"
+SSH_CONFIG_MATCH="Match host *.telimatic.internal user"
 # shellcheck disable=SC2088  # the shell that ssh starts for `exec` expands the ~
 SSH_CONFIG_AUTO='exec "~/.local/bin/telimatic-login --auto"'
 ssh_config_block() { # [USERNAME USERNAMES-FOR-MATCH SHORT-NAMES-LEFT-OUT]
@@ -812,7 +813,7 @@ ssh_config_done() {
     # such Match line (an older form) becomes the strict one: the next sign-in adds the rest.
     if [ -z "${SSH_CONFIG_USER_KNOWN:-}" ]; then
         if ssh_config_our_lines | grep -F -- "${SSH_CONFIG_MATCH} " >/dev/null; then
-            ssh_config_block "$(ssh_config_user_line)" "$(ssh_config_our_lines | sed -n 's/^Match !canonical host [^ ]* user \([^ ]*\) exec .*/\1/p')" \
+            ssh_config_block "$(ssh_config_user_line)" "$(ssh_config_our_lines | sed -n 's/^Match host [^ ]* user \([^ ]*\) exec .*/\1/p')" \
                 "$(ssh_config_our_lines | awk -v h="${SSH_CONFIG_SHORT}" 'index($0, h) == 1 { print substr($0, length(h) + 1); exit }')"
         else
             ssh_config_block
@@ -1284,6 +1285,7 @@ held() {
 # The command line of a process, and its parent. Linux has /proc, and maybe no ps; a Mac has ps.
 args_of() { if [ -r "/proc/$1/cmdline" ]; then tr '\0' ' ' < "/proc/$1/cmdline"; else ps -o args= -p "$1"; fi 2>/dev/null; }
 parent_of() { if [ -r "/proc/$1/status" ]; then awk '$1 == "PPid:" { print $2 }' "/proc/$1/status"; else ps -o ppid= -p "$1" | tr -d ' '; fi 2>/dev/null; }
+started_of() { if [ -r "/proc/$1/stat" ]; then awk '{ print $22 }' "/proc/$1/stat"; else ps -o lstart= -p "$1"; fi 2>/dev/null; }
 
 # Is a person at a terminal waiting for this ssh? Not when ssh's errors go to a file or a program
 # (ansible, cron, a GUI program, VS Code), in a session on another computer (no browser there), or
@@ -1300,6 +1302,7 @@ person() {
         p="$(parent_of "${p}")"
         [ -n "${p}" ] || return 1
     done
+    SSH_PID="${p}"
     local asks=' -[46AaCfgKkMNnqsTtVvXxYy]*(G|O ?[a-z]+)( |$)' batch='[Bb][Aa][Tt][Cc][Hh][Mm][Oo][Dd][Ee][ =]+[Yy]'
     [[ ! "${args}" =~ ${asks} && ! "${args}" =~ ${batch} ]]
 }
@@ -1351,7 +1354,14 @@ auto() {
         return 0
     fi
     person || return 1
-    mkdir -p "${STATE}" 2>/dev/null || return 1
+    mkdir -p "${STATE}/asked" 2>/dev/null || return 1
+    # ssh runs this in both of its readings of the file: the second time for the same ssh, it asks nothing
+    # and says nothing (a sign-in that worked the first time is "held" above).
+    local began="" mark="${STATE}/asked/${SSH_PID}"
+    began="$(started_of "${SSH_PID}")"
+    if [ -n "${began}" ] && [ "$(cat "${mark}" 2>/dev/null)" = "${began}" ]; then return 1; fi
+    find "${STATE}/asked" -type f -mmin +60 -exec rm -f {} + 2>/dev/null
+    [ -z "${began}" ] || echo "${began}" > "${mark}"
     if ! paused; then
         lock || return 1
         held && return 0

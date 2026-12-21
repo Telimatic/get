@@ -1098,7 +1098,7 @@ function Invoke-TelimaticLogin([string]$Exe, [string]$Username, [string]$ServerN
     # The command first: the lines in the ssh config call it. Without it, the username goes before the @.
     $matchForm = $false
     $at = "$($cert.User)@"
-    if (Install-TelimaticLoginCmd $Exe $cert.User) {
+    if (@(Install-TelimaticLoginCmd $Exe $cert.User)[-1]) {
         $matchForm = Install-TelimaticSignedInConfig $config $cert.User $settings.LeftOut
         $at = ''
     }

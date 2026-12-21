@@ -143,7 +143,8 @@ and prints them before it changes anything:
    prints the block before the script writes it; `--uninstall` removes exactly the block.
    ssh matches the block against the name you **type**. An alias of your own (`Host b1` with
    `HostName b1.<...>.telimatic.internal`) is not covered: add `StrictHostKeyChecking yes` to that
-   alias block (`--verify` names each such alias). If ssh still asks the "authenticity of host"
+   alias block (`--verify` names each such alias). Such an alias gets the automatic sign-in and the username only when
+   your own file has `CanonicalizeHostname` lines (then ssh reads the file again under the full name). If ssh still asks the "authenticity of host"
    question for one of our hosts, answer no and report it. A `~/.ssh/config` the script may not
    write (a read-only link) is left as it is, and the script prints the lines to add by hand.
 5. It runs `step ssh login`. The sign-in needs a row in the ansible `users` list; a person with
@@ -154,7 +155,7 @@ and prints them before it changes anything:
    knows the name.) Before the browser opens it puts a throw-away certificate into the key agent and
    takes it out again, because 1Password's agent cannot hold one. **Only after a certificate was read
    back** it puts `telimatic-login` into `~/.local/bin` and adds to the block of part 4: the short names
-   (`HostName %h.telimatic.internal`), and one `Match !canonical host ... user ... exec "telimatic-login --auto"` part.
+   (`HostName %h.telimatic.internal`), and one `Match host ... user ... exec "telimatic-login --auto"` part.
    ssh runs that command at each login to one of our names. With a valid certificate in the agent it
    says yes, and ssh uses `User <username>`, `IdentityAgent SSH_AUTH_SOCK` and `IdentitiesOnly no`;
    else it signs in when a person waits (above), or says no, and ssh reads on in the person's own config.

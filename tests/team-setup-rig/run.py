@@ -831,7 +831,8 @@ def case_blake_canonicalize_lines(root):
     takes over only our short names; for every other name the person's lines work as before."""
     own = ("CanonicalizeHostname yes\nCanonicalDomains telimatic.internal\nCanonicalizeMaxDots 5\nCanonicalizeFallbackLocal yes\n"
            "Host *.oci.telimatic.internal\n    User blue\n    Port 2222\n"
-           "Host db.corp.aws\n    User dba\nHost *.prod.aws\n    ProxyJump jump.example.org\nHost gw.oci\n    HostName 192.0.2.9\n")
+           "Host db.corp.aws\n    User dba\nHost *.prod.aws\n    ProxyJump jump.example.org\nHost gw.oci\n    HostName 192.0.2.9\n"
+           "Host c1\n    HostName " + FULL + "\n")
     c = Case(root)
     write_home(c, ".ssh/config", own)
     write_home(c, ".ssh/known_hosts", "bastion.client.aws ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwn\n")
@@ -842,7 +843,18 @@ def case_blake_canonicalize_lines(root):
     short = ssh_config_of(c, SHORT)
     text = c.read(".ssh/config")
     again = c.run("--step", FAKE_CA_USER="jsmith")
+    # The real ssh on a terminal, with no certificate: the short name, the full name and the person's own alias
+    # each open one browser and log in as our user (ssh runs the line in its second reading for the alias).
+    c.write_exec(os.path.join(c.bin, "went"), '#!/bin/sh\necho "$1@$2" >> "$FAKE_LOG_DIR/went"\nexit 1\n')
+    signed = {}
+    for n in ("c1", SHORT, FULL):
+        c.agent("-D")
+        signed[n] = ssh_on_terminal(c, n)
+    held = ssh_on_terminal(c, "c1")
     return [
+        (all(s[:2] == ("jsmith@" + FULL, 1) and s[2].count("a browser opens") == 1 for s in signed.values()),
+         f"no certificate: one browser each, said once, then our user: {signed}"),
+        (held[:2] == ("jsmith@" + FULL, 0), f"the alias with a certificate: our user, no browser: {held}"),
         (r.returncode == 0 and text.decode().endswith(own) and after == before, f"own names go where they went before: {before} {after}\n" + out_of(r)),
         ((short["hostname"], short["user"], short["port"], short["stricthostkeychecking"]) == (FULL, "jsmith", "2222", "true"),
          f"a short name: the full name, our username, the person's own port, strict host keys: {short}"),
