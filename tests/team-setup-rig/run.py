@@ -703,7 +703,7 @@ def case_ssh_opens_no_browser_without_a_person(root):
         checks.append(("--max-time 2 " in f.read(), "the question to the login server has a limit of 2 seconds"))
     os.remove(os.path.join(c.home, ".local/bin/telimatic-login"))
     gone = ssh_on_terminal(c, FULL)
-    checks.append((gone[:2] == ("ubuntu@" + FULL, 0) and "not found" not in gone[2], f"telimatic-login deleted by hand: ssh works as before: {gone}"))
+    checks.append((gone[:2] == ("ubuntu@" + FULL, 0) and "telimatic-login" in gone[2], f"telimatic-login deleted by hand: ssh works as before, and the shell names it: {gone}"))
     return checks
 
 

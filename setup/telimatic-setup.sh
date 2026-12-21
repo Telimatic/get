@@ -188,8 +188,9 @@ SSH_CONFIG_STRICT="Host *.telimatic.internal
     StrictHostKeyChecking yes"
 SSH_CONFIG_SHORT="Host *.*.oci *.*.aws"
 SSH_CONFIG_MATCH="Match !canonical host *.telimatic.internal user"
-SSH_CONFIG_AUTO="exec \"test -x ~/.local/bin/telimatic-login && ~/.local/bin/telimatic-login --auto\""
-ssh_config_block() { # [USERNAME LOCAL-USERNAME-PATTERN SHORT-NAMES-LEFT-OUT]
+# shellcheck disable=SC2088  # the shell that ssh starts for `exec` expands the ~
+SSH_CONFIG_AUTO='exec "~/.local/bin/telimatic-login --auto"'
+ssh_config_block() { # [USERNAME USERNAMES-FOR-MATCH SHORT-NAMES-LEFT-OUT]
     SSH_CONFIG_BLOCK="${SSH_CONFIG_BEGIN}
 ${SSH_CONFIG_STRICT}${1:+
 ${SSH_CONFIG_SHORT}${3:-}
@@ -197,7 +198,7 @@ ${SSH_CONFIG_SHORT}${3:-}
     StrictHostKeyChecking yes
     CanonicalizeHostname yes
     CanonicalizeMaxDots 1
-${SSH_CONFIG_MATCH} ${2:-},$1 ${SSH_CONFIG_AUTO}
+${SSH_CONFIG_MATCH} ${2:-$1} ${SSH_CONFIG_AUTO}
     User $1
     IdentityAgent SSH_AUTH_SOCK
     IdentitiesOnly no}
@@ -811,7 +812,7 @@ ssh_config_done() {
     # such Match line (an older form) becomes the strict one: the next sign-in adds the rest.
     if [ -z "${SSH_CONFIG_USER_KNOWN:-}" ]; then
         if ssh_config_our_lines | grep -F -- "${SSH_CONFIG_MATCH} " >/dev/null; then
-            ssh_config_block "$(ssh_config_user_line)" "$(ssh_config_our_lines | sed -n 's/^Match !canonical host [^ ]* user \([^ ]*\),[^ ,]* exec .*/\1/p')" \
+            ssh_config_block "$(ssh_config_user_line)" "$(ssh_config_our_lines | sed -n 's/^Match !canonical host [^ ]* user \([^ ]*\) exec .*/\1/p')" \
                 "$(ssh_config_our_lines | awk -v h="${SSH_CONFIG_SHORT}" 'index($0, h) == 1 { print substr($0, length(h) + 1); exit }')"
         else
             ssh_config_block
@@ -881,7 +882,8 @@ ssh_config_signed_in() {
     # The name that ssh uses when none is typed: ssh says it, and any unusual letter becomes "?".
     local me=""
     me="$(ssh -G -F /dev/null host.telimatic.internal </dev/null 2>/dev/null | sed -n 's/^user //p' | sed 's/[^A-Za-z0-9._-]/?/g')" || true
-    ssh_config_block "${LOGIN_USER}" "${me:-${LOGIN_USER}}" "$(sed -n 's/^short / !/p' <<<"${OWN_SETTINGS}" | tr -d '\n')"
+    case "${me}" in ""|"${LOGIN_USER}") me="${LOGIN_USER}" ;; *) me="${me},${LOGIN_USER}" ;; esac
+    ssh_config_block "${LOGIN_USER}" "${me}" "$(sed -n 's/^short / !/p' <<<"${OWN_SETTINGS}" | tr -d '\n')"
     SSH_CONFIG_USER_KNOWN=1
     if [ -e "${SSH_CONFIG}" ] && [ ! -w "${SSH_CONFIG}" ]; then
         ssh_config_install      # it prints the block to add by hand

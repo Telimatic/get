@@ -104,7 +104,8 @@ a valid certificate is in your key agent: `ssh <server>` then uses your username
 of your terminal, also when your own config says `User ubuntu` or names another agent. With
 another name before the `@`, and when you have no certificate, your own settings and keys work as
 before. On Windows the agent keeps the certificate after its 16 hours; there `telimatic-login.cmd --check`
-reads its end time, and after it your own settings hold again. `--uninstall` takes the lines out.
+reads its end time, and after it your own settings hold again. `--uninstall` takes the lines out. (If you delete
+`telimatic-login` by hand, ssh says "not found" for it at each login to our servers: run `--uninstall`.)
 
 **If you are stuck:**
 
