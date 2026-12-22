@@ -21,24 +21,32 @@
 #      ca-on-runner-host), so every later step command would refuse the connection.
 #   4. SSH HOST TRUST. One `@cert-authority` line in ~/.ssh/known_hosts: ssh then checks every
 #      *.telimatic.internal host by its host certificate, so a first login to a host our CA signed
-#      asks no "authenticity of host" question. And a short block at the top of ~/.ssh/config
+#      asks no "authenticity of host" question. And a file of our own, ~/.ssh/telimatic_config,
 #      sets StrictHostKeyChecking yes for *.telimatic.internal, so ssh REFUSES a host whose key
-#      our CA did not sign ("Host key verification failed") instead of asking. ssh matches that
-#      block against the name you TYPE: an alias of your own (Host b1 / HostName
+#      our CA did not sign ("Host key verification failed") instead of asking. One Include line at
+#      the top of ~/.ssh/config reads it; your settings for other hosts do not change. ssh matches
+#      it against the name you TYPE: an alias of your own (Host b1 / HostName
 #      b1.<...>.telimatic.internal) is not covered. If ssh still asks the "authenticity of host"
 #      question for one of our hosts, answer no and report it, and put StrictHostKeyChecking yes
 #      in your alias block. No sudo.
-#   5. SIGN-IN. It asks for your Telimatic Google email and your username (the `username` of your
-#      row in the ansible `users` list; it is NOT always the part of your email before the @), and
-#      runs `step ssh login`. A browser opens for the Google sign-in. A username that starts with
-#      `ext-` (an outside person) signs in through the `google-outside` provisioner; any other
-#      through `google` (ansible docs/runbooks/ssh-certificates.md, "Get step on your laptop (staff, Mac or Windows)").
+#   5. SIGN-IN. It runs `step ssh login`. A browser opens: you choose your telimatic.com Google
+#      account. It asks you NOTHING else. Your username on our servers is not always the part of
+#      your email before the @, but the login server knows it: when the script does not, it signs
+#      in once with no name, the server answers with your name, and the browser opens a second
+#      time. The script reads the name back from your certificate and adds it to the file of
+#      part 4, in lines that hold ONLY WHILE the certificate is in your key agent: without one, ssh
+#      uses your own settings and keys, as before. It puts a small command, `telimatic-login`,
+#      into ~/.local/bin: it gets the next certificate, because one lasts 16 hours. With
+#      --host <name> it ends with one real login to that host. The file also makes short names work
+#      (`ssh web1.oci`) and lets ssh in a terminal open the browser when the certificate has ended.
+#      An outside person (a username that starts with `ext-`) gives --user, and signs in through the `google-outside` provisioner; everybody else through `google`
+#      (ansible docs/runbooks/ssh-certificates.md, "Get step on your laptop (staff, Mac or Windows)").
 #
 # Options: --show (print the plan, change nothing), --verify (check each part, change nothing;
-# exit 0 only when all are in place; with --host <name> it also logs in to that host),
+# exit 0 only when all are in place), --host <name> (one real login to that host at the end),
 # --ca-only (part 1 only), --step (parts 2-5, no sudo), --uninstall, --no-login,
-# --email <you@telimatic.com>, --user <username>, --yes (no "press Enter" pause). Run it again
-# at any time: a part that is already done says so and changes nothing.
+# --user <username>, --yes (no "press Enter" pause). --email is still accepted and not needed.
+# Run it again at any time: a part that is already done says so and changes nothing.
 #
 # WHAT YOU ARE TRUSTING, IN ONE PARAGRAPH. The certificate below is PUBLIC: the CA's public half.
 # The private key that signs with it lives only in Oracle Cloud vaults and is not in this script,
@@ -133,8 +141,8 @@ PATH_MARK="# added by telimatic-setup: the step CLI"
 # no "authenticity of host ... can't be established" question on a first login to a
 # host our CA signed. A host that shows a key this CA did not sign for the name you
 # dialled is NOT refused by ssh's default (StrictHostKeyChecking ask): ssh falls back
-# to the plain key and asks the usual question. So part 4 also writes SSH_CONFIG_BLOCK
-# (below) at the top of ~/.ssh/config: StrictHostKeyChecking yes for these names
+# to the plain key and asks the usual question. So part 4 also writes SSH_CONFIG_LINES
+# (below) for ssh to read first: StrictHostKeyChecking yes for these names
 # only, and then ssh refuses such a host (decided 2026-12-14).
 #
 # This is the CA's PUBLIC key. It can check a host certificate; it cannot sign
@@ -150,17 +158,63 @@ HOST_CA_LINE="@cert-authority *.telimatic.internal ${HOST_CA_KEY}"
 # The comment line written above it, so a person reading known_hosts knows where it came from.
 HOST_CA_MARK="# added by telimatic-setup: the Telimatic SSH host CA (get.telimatic.com/setup)"
 
-# The ~/.ssh/config block. ssh uses the FIRST value it reads for each option, so the block
-# goes at the TOP of the file, where a "Host *" or a global "StrictHostKeyChecking no"
-# further down cannot win over it. Its last line, "Host *", gives the lines after the
-# block back to every host, so your own settings at the top of the file keep their meaning.
+# The ssh settings for our servers. They are in a file of our own, ~/.ssh/telimatic_config, and one
+# Include line at the TOP of ~/.ssh/config reads it: ssh uses the FIRST value it reads for each
+# option, so a "Host *" or a global "StrictHostKeyChecking no" further down cannot win over ours.
+# A file, and not these lines in ~/.ssh/config itself: a "Host" line holds for every line after it,
+# up to the next "Host" or "Match". Your own first lines, when they have no "Host" above them, would
+# then hold for our servers only. An older run wrote the lines there, with a closing "Host *" against
+# that. ssh keeps the "Host" and "Match" of an included file inside that file, so your other hosts
+# do not change and no "Host *" is needed. This run replaces the older block.
+#
+# Our file has the strict host-key lines. The other lines go in only after a sign-in that worked:
+#   * "Host *.*.oci *.*.aws": the short name of a server works (`ssh web1.east.oci` for
+#     web1.east.oci.telimatic.internal). A name that your own config or known_hosts already has is left out
+#     ("!name"): .aws is also a public top-level domain, and another company can have names under both.
+#     CanonicalizeHostname makes ssh read the file a second time under the full name, so your own
+#     "Host *.telimatic.internal" lines hold for the short name too. CanonicalizeMaxDots 1: with no DNS
+#     question, because the full name has more dots. (Not CanonicalDomains, which asks DNS for the full
+#     name and only then reads its lines: your own "Host *" lines, a 1Password agent there, would win.)
+#   * "Match ... exec": ssh runs `telimatic-login --auto` at each connection to one of our names. With a
+#     valid certificate in your key agent it answers yes at once. With none, and a person at a
+#     terminal, it opens the browser for the next one. Else it answers no, and your own settings,
+#     keys and agent hold for our servers, as if these lines were not there. With another name before the
+#     @ (`ssh ubuntu@<server>`) ssh does not run it: "user" lists your name here and your name there.
+#     ssh runs it in both of its readings of the file (a short name; an alias of yours when your own lines
+#     canonicalize names): telimatic-login asks and speaks only once for one ssh.
+#   * User: your username on our servers, so `ssh <server>` needs no name.
+#   * IdentityAgent SSH_AUTH_SOCK, IdentitiesOnly no: a config that sends every host to another agent
+#     (1Password's "IdentityAgent ..."), or that says "IdentitiesOnly yes", would hide the certificate,
+#     and ssh would say "Permission denied" with a good certificate.
+# Every program that reads this file follows it: ssh, scp, rsync, git over ssh, VS Code Remote-SSH.
+# (Not `step ssh proxycommand`: it asks the login server at each login, so every ssh would need it.)
 SSH_CONFIG_BEGIN="# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>"
 SSH_CONFIG_END="# <<< telimatic-setup <<<"
-SSH_CONFIG_BLOCK="${SSH_CONFIG_BEGIN}
-Host *.telimatic.internal
+SSH_CONFIG_STRICT="Host *.telimatic.internal
+    StrictHostKeyChecking yes"
+SSH_CONFIG_SHORT="Host *.*.oci *.*.aws"
+SSH_CONFIG_MATCH="Match host *.telimatic.internal user"
+# shellcheck disable=SC2088  # the shell that ssh starts for `exec` expands the ~
+SSH_CONFIG_AUTO='exec "~/.local/bin/telimatic-login --auto"'
+SSH_OURS_MARK="# written by telimatic-setup (get.telimatic.com/setup): ssh settings for our servers only"
+ssh_config_lines() { # [USERNAME USERNAMES-FOR-MATCH SHORT-NAMES-LEFT-OUT]
+    SSH_CONFIG_LINES="${SSH_OURS_MARK}
+${SSH_CONFIG_STRICT}${1:+
+${SSH_CONFIG_SHORT}${3:-}
+    HostName %h.telimatic.internal
     StrictHostKeyChecking yes
-Host *
-${SSH_CONFIG_END}"
+    CanonicalizeHostname yes
+    CanonicalizeMaxDots 1
+${SSH_CONFIG_MATCH} ${2:-$1} ${SSH_CONFIG_AUTO}
+    User $1
+    IdentityAgent SSH_AUTH_SOCK
+    IdentitiesOnly no}"
+}
+ssh_config_lines
+
+# The certificate's name in the key agent (`ssh-add -l`), and the small command for the next one.
+CERT_COMMENT="telimatic-ssh"
+LOGIN_CMD_MARK="# written by telimatic-setup (get.telimatic.com/setup): a new SSH certificate for our servers"
 
 usage() {
     # Printed inline rather than read out of $0: with `curl | bash`, $0 is "bash".
@@ -174,14 +228,15 @@ as it is.
   CA only      curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --ca-only
   step only    curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --step       (no sudo)
   remove       curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --uninstall
-  check        curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --user <username> --host <host>
+  check        curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --host <host>
 
-  --email <you@telimatic.com>  your Telimatic Google sign-in (else the script asks)
-  --user <username>            your username on our hosts (else the script asks)
+  --user <username>            your username on our servers (not needed: the login server tells it;
+                               an outside person, ext-..., must give it)
   --no-login                   do not sign in at the end
   --yes                        do not pause before the changes
   --verify                     check each part and change nothing; exit 0 only when all are in place
-  --host <host>                with --verify: also log in to <host>.telimatic.internal as --user
+  --host <host>                also log in to <host>.telimatic.internal once, after the sign-in or with
+                               --verify: the proof that a server lets you in
 
 --show prints the certificate, then each change the script would make, and changes nothing.
 
@@ -206,6 +261,21 @@ ask() {
     printf '%s' "$1" >/dev/tty
     IFS= read -r answer </dev/tty || answer=""
     printf '%s' "${answer}"
+}
+
+# The one rule for a username, wherever it comes from (--user, the login server's refusal, the
+# certificate): it goes into a shell script and into ~/.ssh/config. The letters are written out
+# because [a-z] holds upper-case letters in some locales.
+valid_user() {
+    case "$1" in
+        ""|-*|*[!abcdefghijklmnopqrstuvwxyz0123456789_-]*) return 1 ;;
+    esac
+}
+
+valid_host() {
+    case "$1" in
+        ""|-*|*[!A-Za-z0-9.-]*) return 1 ;;
+    esac
 }
 
 parse_args() {
@@ -470,16 +540,24 @@ is_smallstep() {
 # from an earlier run); then ours in STEP_BIN_DIR when PATH does not have it yet.
 # OUR copy (STEP_BIN_DIR/step, from an earlier run) is used only when it is the pinned version:
 # when the pin moves (a security fix), the next run installs the new one; a copy that does not
-# run at all is replaced too. Any other step on PATH (Homebrew's) is the person's, used as it is.
+# run at all is replaced too. Any other step on PATH (Homebrew's) is the person's, used as it is unless it is too old.
 find_step() {
     STEP=""
+    STEP_TOO_OLD=""
     local on_path=""
     on_path="$(command -v step 2>/dev/null)" || on_path=""
     if [ -n "${on_path}" ] && [ "${on_path}" != "${STEP_BIN_DIR}/step" ]; then
         is_smallstep "${on_path}" \
             || die "the program named step at ${on_path} is not the smallstep CLI (\`step version\` does not say \"Smallstep CLI\"). Remove or rename it, then run this script again."
-        STEP="${on_path}"
-    elif [ -x "${STEP_BIN_DIR}/step" ] && is_pinned_step "${STEP_BIN_DIR}/step"; then
+        # `step ssh login --comment` came with step 0.26.2: an older one is left alone, and ours
+        # goes beside it.
+        if grep -q -e '--comment' <<<"$("${on_path}" ssh login --help </dev/null 2>/dev/null)"; then
+            STEP="${on_path}"
+            return 0
+        fi
+        STEP_TOO_OLD="${on_path}"
+    fi
+    if [ -x "${STEP_BIN_DIR}/step" ] && is_pinned_step "${STEP_BIN_DIR}/step"; then
         STEP="${STEP_BIN_DIR}/step"
     fi
 }
@@ -727,14 +805,123 @@ host_ca_uninstall() {
 }
 
 
-# The ~/.ssh/config block (SSH_CONFIG_BLOCK, above). "Done" means the file STARTS with the
-# block: a block further down would lose to a value read before it.
+# Our file (SSH_CONFIG_LINES, above) and the block in ~/.ssh/config that reads it. "Done" means that
+# our file has the lines, and that ~/.ssh/config STARTS with the block: further down it would lose
+# to a value read before it. (The path is written out: `~` in an Include is the home directory of the
+# password database, and this script writes to $HOME.)
 ssh_config_file() {
     SSH_CONFIG="${HOME}/.ssh/config"
+    SSH_OURS="${HOME}/.ssh/telimatic_config"
+    SSH_CONFIG_BLOCK="${SSH_CONFIG_BEGIN}
+Include \"${SSH_OURS}\"
+${SSH_CONFIG_END}"
+}
+
+ssh_config_on_top() {
+    [ -f "${SSH_CONFIG}" ] && [ "$(head -n 3 "${SSH_CONFIG}")" = "${SSH_CONFIG_BLOCK}" ]
+}
+
+ssh_ours_is_ours() {
+    [ -f "${SSH_OURS}" ] && [ "$(head -n 1 "${SSH_OURS}")" = "${SSH_OURS_MARK}" ]
 }
 
 ssh_config_done() {
-    [ -f "${SSH_CONFIG}" ] && [ "$(head -n 5 "${SSH_CONFIG}")" = "${SSH_CONFIG_BLOCK}" ]
+    # The username that an earlier run wrote stays, unless this run knows a newer one. Lines with no
+    # such Match line (an older form) become the strict ones: the next sign-in adds the rest.
+    if [ -z "${SSH_CONFIG_USER_KNOWN:-}" ]; then
+        if ssh_config_our_lines | grep -F -- "${SSH_CONFIG_MATCH} " >/dev/null; then
+            ssh_config_lines "$(ssh_config_user_line)" "$(ssh_config_our_lines | sed -n 's/^Match host [^ ]* user \([^ ]*\) exec .*/\1/p')" \
+                "$(ssh_config_our_lines | awk -v h="${SSH_CONFIG_SHORT}" 'index($0, h) == 1 { print substr($0, length(h) + 1); exit }')"
+        else
+            ssh_config_lines
+        fi
+    fi
+    ssh_config_on_top && ssh_ours_is_ours && [ "$(cat "${SSH_OURS}")" = "${SSH_CONFIG_LINES}" ]
+}
+
+# Our lines as they are now: in our file, or in the block itself when an older run wrote them there.
+# And the username in them, or empty.
+ssh_config_our_lines() {
+    local old=""
+    if [ -f "${SSH_CONFIG}" ]; then
+        old="$(awk -v b="${SSH_CONFIG_BEGIN}" -v e="${SSH_CONFIG_END}" '
+            $0 == b { on = 1 } $0 == e { on = 0 }
+            on' "${SSH_CONFIG}")"
+    fi
+    case "${old}" in
+        *"${SSH_CONFIG_STRICT}"*) printf '%s\n' "${old}" ;;
+        *) if ssh_ours_is_ours; then cat "${SSH_OURS}"; fi ;;
+    esac
+}
+
+ssh_config_user_line() {
+    ssh_config_our_lines | awk '$1 == "User" && !seen { print $2; seen = 1 }'
+}
+
+# What the person's OWN config (without our block) says for our names, one line for each:
+#   user NAME, agent PATH   only where it differs from ssh's own default
+#   short PATTERN           a name under .oci or .aws that the person has already, so it is not ours to
+#                           take: in the config or in known_hosts, and not known there as our server
+#                           (<name>.telimatic.internal). "Host *.oci" alone, with no HostName, is no such name.
+# ssh itself answers: with -v it names each file it reads (so an Include counts), and -G prints what it
+# would use and connects nowhere. The names: every Host and Match pattern of those files, and known_hosts.
+ssh_config_own() {
+    [ -f "${SSH_CONFIG}" ] && command -v ssh >/dev/null 2>&1 || return 0
+    local own="${TMPDIR_SELF:?}/ssh_config_own" names="${TMPDIR_SELF:?}/ssh_names" name="" default="" f="" got=""
+    ssh_config_rewrite "${own}" none
+    default="$(ssh -G -F /dev/null host.telimatic.internal </dev/null 2>/dev/null | awk '$1 == "user" || $1 == "identityagent"')"
+    {
+        printf 'host.telimatic.internal\n'
+        ssh -v -G -F "${own}" host.telimatic.internal </dev/null 2>&1 | tr -d '\r' |
+            sed -n 's/^debug1: Reading configuration data //p' | sort -u |
+            while IFS= read -r f; do
+                [ -r "${f}" ] || continue
+                awk 'tolower($1) == "host" || tolower($1) == "match" {
+                         for (i = 2; i <= NF; i++) { n = split($i, p, ","); for (j = 1; j <= n; j++) print p[j] }
+                     }' "${f}"
+            done
+        [ ! -f "${KNOWN_HOSTS}" ] || awk '$1 !~ /^[@#|]/ { n = split($1, p, ","); for (j = 1; j <= n; j++) print p[j] }' "${KNOWN_HOSTS}"
+    } | tr -d '"[]!' | sed -e 's/:[0-9]*$//' | sort -u > "${names}"
+    { sed 's/[*?]/x/g' "${names}" | grep -E '^[A-Za-z0-9.-]+[.]telimatic[.]internal$' | sort -u | head -n 100 || true; } |
+        while IFS= read -r name; do
+            ssh -G -F "${own}" "${name}" </dev/null 2>/dev/null | awk '$1 == "user" || $1 == "identityagent"' || true
+        done | { grep -vxF -e "${default:-none}" -e "identityagent SSH_AUTH_SOCK" || true; } | sed 's/^identityagent /agent /' | sort -u
+    { grep -E '^[A-Za-z0-9.*?-]+[.](oci|aws)$' "${names}" | head -n 500 || true; } |
+        while IFS= read -r name; do
+            f="$(tr '*?[:upper:]' 'xx[:lower:]' <<<"${name}")"
+            got="$(ssh -G -F "${own}" "${f}" </dev/null 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')" || true
+            case "${got}" in ""|"${f}.telimatic.internal") continue ;; esac
+            if [ "${got}" = "${f}" ]; then
+                case "${name}" in "*.oci"|"*.aws"|"*.*.oci"|"*.*.aws") continue ;; esac
+                if grep -qixF -- "${f}.telimatic.internal" "${names}"; then continue; fi
+            fi
+            printf 'short %s\n' "${name}"
+        done
+}
+
+# After the sign-in: the lines for the short names, the username and the agent go into our file.
+ssh_config_signed_in() {
+    ssh_config_file
+    known_hosts_file
+    OWN_SETTINGS="$(ssh_config_own)"
+    # The name that ssh uses when none is typed: ssh says it, and any unusual letter becomes "?".
+    local me=""
+    me="$(ssh -G -F /dev/null host.telimatic.internal </dev/null 2>/dev/null | sed -n 's/^user //p' | sed 's/[^A-Za-z0-9._-]/?/g')" || true
+    case "${me}" in ""|"${LOGIN_USER}") me="${LOGIN_USER}" ;; *) me="${me},${LOGIN_USER}" ;; esac
+    ssh_config_lines "${LOGIN_USER}" "${me}" "$(sed -n 's/^short / !/p' <<<"${OWN_SETTINGS}" | tr -d '\n')"
+    SSH_CONFIG_USER_KNOWN=1
+    if [ -e "${SSH_CONFIG}" ] && [ ! -w "${SSH_CONFIG}" ]; then
+        ssh_config_install      # it prints the block to add by hand
+    else
+        ssh_config_install >/dev/null
+    fi
+    # ssh says whether it follows the lines: it runs `exec` with the person's own shell.
+    if [ "$(ssh_would_use host.telimatic.internal user)" = "${LOGIN_USER}" ]; then SSH_FOLLOWS=1; fi
+}
+
+# One setting that ssh would use for a name. Connects nowhere.
+ssh_would_use() {
+    ssh -G "$1" </dev/null 2>/dev/null | awk -v k="$2" '$1 == k && !seen { print $2; seen = 1 }' || true
 }
 
 # How many of our marker lines the file holds: "0 0" (none), "1 1" (one block), else broken.
@@ -808,30 +995,49 @@ ssh_config_write() {
     fi
 }
 
+# Writes our file in one step, mode 0600: ssh never reads half of it.
+ssh_ours_write() {
+    local new=""
+    if [ -e "${SSH_OURS}" ] && ! ssh_ours_is_ours; then
+        die "${SSH_OURS} is not a file of this script, so it was not changed. Give it another name, then run the script again."
+    fi
+    new="$(mktemp "${SSH_OURS}.XXXXXX")" || die "could not make a file in ${HOME}/.ssh."
+    printf '%s\n' "${SSH_CONFIG_LINES}" > "${new}"
+    mv -f "${new}" "${SSH_OURS}"
+}
+
 ssh_config_install() {
     ssh_config_file
     stale_copy_check "${SSH_CONFIG}"
     if ssh_config_done; then
-        say "SSH config: the strict host-key block is already at the top of ${SSH_CONFIG}, nothing to do."
+        say "SSH config: ${SSH_CONFIG} already reads our settings (${SSH_OURS}) at the top, nothing to do."
         return 0
     fi
-    local new=""
-    if [ -e "${SSH_CONFIG}" ] && [ ! -w "${SSH_CONFIG}" ]; then
-        # A file this user may not write (a read-only link, as Nix home-manager makes): say what
-        # to add, and go on to the sign-in.
-        say "SSH config: ${SSH_CONFIG} is not writable, so it was NOT changed. Add these lines at its top yourself:"
-        printf '%s\n' "${SSH_CONFIG_BLOCK}" | sed 's/^/    /'
-        return 0
-    fi
+    local new="" by_hand=""
     if [ ! -d "${HOME}/.ssh" ]; then
         mkdir -m 0700 "${HOME}/.ssh"
     fi
+    SSH_CONFIG_USER_OLD="$(ssh_config_user_line)"     # for the sign-in, when this run takes an older block out
     new="$(mktemp "${TMPDIR_SELF:?}/ssh_config.XXXXXX")" || die "mktemp made no file in ${TMPDIR_SELF}."
     [ -f "${new}" ] || die "mktemp made no file in ${TMPDIR_SELF}."
-    ssh_config_rewrite "${new}" top
-    ssh_config_write "${new}"
-    ssh_config_done || die "the strict host-key block is not at the top of ${SSH_CONFIG} after it was written."
-    say "SSH config: added the strict host-key block at the top of ${SSH_CONFIG} (*.telimatic.internal only)."
+    if [ -e "${SSH_CONFIG}" ] && [ ! -w "${SSH_CONFIG}" ]; then
+        by_hand=1
+    else
+        ssh_config_rewrite "${new}" top      # before our file: it stops on a broken block
+    fi
+    ssh_ours_write
+    if ! ssh_config_on_top; then
+        if [ -n "${by_hand}" ]; then
+            # A file this user may not write (a read-only link, as Nix home-manager makes): say what
+            # to add, and go on to the sign-in.
+            say "SSH config: ${SSH_CONFIG} is not writable, so it was NOT changed. Add these lines at its top yourself:"
+            printf '%s\n' "${SSH_CONFIG_BLOCK}" | sed 's/^/    /'
+            return 0
+        fi
+        ssh_config_write "${new}"
+    fi
+    ssh_config_done || die "${SSH_CONFIG} does not read ${SSH_OURS} at the top after it was written."
+    say "SSH config: ${SSH_CONFIG} now reads ${SSH_OURS} at the top (strict host keys for *.telimatic.internal only)."
 }
 
 ssh_config_uninstall() {
@@ -839,6 +1045,7 @@ ssh_config_uninstall() {
     stale_copy_check "${SSH_CONFIG}"
     if [ "$(ssh_config_markers)" = "0 0" ]; then
         say "SSH config: no telimatic-setup block in ${SSH_CONFIG}, nothing to remove."
+        ssh_ours_remove
         return 0
     fi
     local new=""
@@ -847,7 +1054,15 @@ ssh_config_uninstall() {
     ssh_config_rewrite "${new}" none
     ssh_config_write "${new}"
     [ "$(ssh_config_markers)" = "0 0" ] || die "the telimatic-setup block is still in ${SSH_CONFIG} after it was removed."
-    say "SSH config: removed the strict host-key block from ${SSH_CONFIG}."
+    say "SSH config: removed the telimatic-setup block from ${SSH_CONFIG}."
+    ssh_ours_remove
+}
+
+ssh_ours_remove() {
+    if ssh_ours_is_ours; then
+        rm -f "${SSH_OURS}"
+        say "SSH config: removed ${SSH_OURS}."
+    fi
 }
 
 # What ssh itself will do for a *.telimatic.internal name: `ssh -G` prints the settings it
@@ -910,19 +1125,12 @@ verify_host() {
 }
 
 verify() {
-    local bad=0 keys=""
+    local bad=0
     if step_as_sudo; then
         die "run --verify as yourself, not under sudo: it reads your own step settings, known_hosts and SSH agent."
     fi
     if [ -n "${LOGIN_USER}" ]; then
-        case "${LOGIN_USER}" in
-            -*|*[!a-z0-9_-]*) die "\"${LOGIN_USER}\" is not a username (lower-case letters, digits, - and _ only)." ;;
-        esac
-    fi
-    if [ -n "${VERIFY_HOST}" ]; then
-        case "${VERIFY_HOST}" in
-            -*|*[!A-Za-z0-9.-]*) die "\"${VERIFY_HOST}\" is not a host name." ;;
-        esac
+        valid_user "${LOGIN_USER}" || die "\"${LOGIN_USER}\" is not a username (lower-case letters, digits, - and _ only)."
     fi
     say "Checking this machine (nothing is changed):"
     if ca_present; then
@@ -971,10 +1179,10 @@ verify() {
         ssh_config_file
         say "                     NOT strict: ssh -G says StrictHostKeyChecking ${strict} for *.telimatic.internal."
         if ssh_config_done; then
-            say "                     The block is at the top of ${SSH_CONFIG}, so ssh reads another file: it takes"
+            say "                     Our settings are at the top of ${SSH_CONFIG}, so ssh reads another file: it takes"
             say "                     ~/.ssh/config from the home directory in the password database, not from \$HOME."
         else
-            say "                     Run the script with --step: it puts the block at the top of ${SSH_CONFIG}."
+            say "                     Run the script with --step: it puts our settings at the top of ${SSH_CONFIG}."
         fi
         bad=1
     fi
@@ -982,16 +1190,16 @@ verify() {
     while IFS= read -r alias; do
         [ -n "${alias}" ] || continue
         say "                     NOT strict for your alias ${alias}: it goes to a *.telimatic.internal host, and ssh"
-        say "                     matches our block only against the name you type. Add StrictHostKeyChecking yes"
+        say "                     matches our settings only against the name you type. Add StrictHostKeyChecking yes"
         say "                     to your \"Host ${alias}\" block, or ssh to the full name."
         bad=1
     done <<<"$(ssh_alias_gaps)"
-    keys="$(ssh-add -l </dev/null 2>/dev/null)" || true
-    if grep -q -- '-CERT)' <<<"${keys}"; then
-        say "  5. sign-in       : ok, the SSH agent holds a certificate."
+    if cert_read; then
+        say "  5. sign-in       : ok, the key agent holds the certificate of \"${CERT_USER}\", valid until ${CERT_END}."
+        [ -n "${LOGIN_USER}" ] || LOGIN_USER="${CERT_USER}"
     else
-        say "  5. sign-in       : NO certificate in the SSH agent. It lasts 16 hours: sign in again with"
-        say "                     the script, or: step ssh login <you>@telimatic.com --provisioner google --principal <your username>"
+        say "  5. sign-in       : NO certificate in the key agent. One lasts 16 hours: run telimatic-login, or this"
+        say "                     script again."
         bad=1
     fi
     if [ -n "${VERIFY_HOST}" ]; then
@@ -1007,10 +1215,11 @@ verify() {
 }
 
 # ==========================================================================
-# Part 5: sign in. The principal rule is the CA's (services/ssh-ca/templates):
-# the principal is your username from the `users` list, never derived from
-# your email; an `ext-` username is an outside person and signs in through
-# `google-outside`.
+# Part 5: sign in. The principal rule is the CA's (services/ssh-ca/templates in the
+# ansible repository): one certificate carries exactly one name, the person's username
+# from the `users` list, never derived from the email. A request with another name, or
+# with none, is refused, and the refusal NAMES the right one ("... signs only the one
+# principal <name> for this account"). That answer is how this script learns it.
 # ==========================================================================
 login_provisioner() {
     case "${LOGIN_USER}" in
@@ -1019,97 +1228,422 @@ login_provisioner() {
     esac
 }
 
-login_ask() {
-    [ "${NO_LOGIN}" = 1 ] && return 0
-    if [ -n "${EMAIL}" ] && [ -n "${LOGIN_USER}" ]; then return 0; fi
-    have_tty || return 0
-    say "Sign-in: the last step gets you an SSH certificate. Press Enter on an empty line to skip it."
-    if [ -z "${EMAIL}" ]; then
-        EMAIL="$(ask "  Your Telimatic Google email (you@telimatic.com): ")"
-    fi
-    if [ -n "${EMAIL}" ] && [ -z "${LOGIN_USER}" ]; then
-        say "  Your username on our hosts is the \`username\` of your row in the ansible users list."
-        say "  It is not always the part of your email before the @. Ask in #engineering if unsure."
-        LOGIN_USER="$(ask "  Your username: ")"
-    fi
-    say ""
-}
-
 trim() {
     printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
 }
 
 login_check_input() {
-    EMAIL="$(trim "${EMAIL}")"
     LOGIN_USER="$(trim "${LOGIN_USER}")"
-    [ -z "${EMAIL}" ] && [ -z "${LOGIN_USER}" ] && return 0
-    EMAIL="$(printf '%s' "${EMAIL}" | tr '[:upper:]' '[:lower:]')"
-    case "${EMAIL}" in
-        *[[:space:]]*|*@*@*) die "\"${EMAIL}\" is not an email address." ;;
-        ?*@?*.?*) ;;
-        *) die "\"${EMAIL}\" is not an email address." ;;
-    esac
-    case "${LOGIN_USER}" in
-        "") die "an email was given but no username: add --user <username>." ;;
-        -*|*[!a-z0-9_-]*) die "\"${LOGIN_USER}\" is not a username (lower-case letters, digits, - and _ only)." ;;
-    esac
+    if [ -n "${LOGIN_USER}" ]; then
+        valid_user "${LOGIN_USER}" || die "\"${LOGIN_USER}\" is not a username (lower-case letters, digits, - and _ only)."
+    fi
+    if [ -n "${EMAIL}" ]; then
+        say "NOTE: --email is not needed any more: you choose your Google account in the browser."
+        say ""
+    fi
 }
 
 login_command() {
-    printf 'step ssh login %s --provisioner %s --principal %s' "${EMAIL}" "$(login_provisioner)" "${LOGIN_USER}"
+    printf 'step ssh login --provisioner %s%s --comment %s' "$(login_provisioner)" "${LOGIN_USER:+ --principal ${LOGIN_USER}}" "${CERT_COMMENT}"
+}
+
+# One sign-in. step's words go to the person and to LOGIN_OUT. Exit code: step's.
+login_once() {
+    local -a cmd
+    cmd=("${STEP}" ssh login --provisioner "$(login_provisioner)" --comment "${CERT_COMMENT}")
+    if [ -n "${LOGIN_USER}" ]; then cmd+=(--principal "${LOGIN_USER}"); fi
+    LOGIN_OUT="${TMPDIR_SELF:?}/login.out"
+    # The refusal that names the username is no error for the person: it stays in LOGIN_OUT only.
+    # grep, not awk: mawk (Ubuntu's awk) holds the lines back until step ends, and step waits for the
+    # browser with the address in them.
+    if have_tty; then
+        "${cmd[@]}" 2>&1 </dev/tty | tee "${LOGIN_OUT}" | login_filter
+    else
+        "${cmd[@]}" 2>&1 </dev/null | tee "${LOGIN_OUT}" | login_filter
+    fi
+}
+
+login_filter() {
+    grep --line-buffered -v -e 'signs only the one principal' -e 'Re-run with STEPDEBUG' || true
+}
+
+# The username in the CA's refusal, or empty.
+login_told_user() {
+    sed -nE 's/.*signs only the one principal ([a-z0-9_][a-z0-9_-]*) for this account.*/\1/p' "${LOGIN_OUT}" | head -n 1
+}
+
+# Reads our certificate back from the key agent: CERT_USER, CERT_END (local time), CERT_POS (how
+# many keys the agent offers before it). Fails when the agent holds none.
+cert_read() {
+    local all="" text=""
+    CERT_USER=""; CERT_END=""; CERT_POS=0
+    all="$(ssh-add -L </dev/null 2>/dev/null)" || true
+    printf '%s\n' "${all}" | awk -v c="${CERT_COMMENT}" '$1 ~ /-cert-v01@openssh[.]com$/ && $NF == c { l = $0 } END { if (l != "") print l }' > "${TMPDIR_SELF:?}/cert.pub"
+    [ -s "${TMPDIR_SELF:?}/cert.pub" ] || return 1
+    CERT_POS="$(printf '%s\n' "${all}" | awk -v c="${CERT_COMMENT}" '$1 ~ /-cert-v01@openssh[.]com$/ && $NF == c { n = NR - 1 } END { print n + 0 }')"
+    text="$(ssh-keygen -L -f "${TMPDIR_SELF:?}/cert.pub" </dev/null 2>/dev/null)" || return 1
+    CERT_USER="$(awk 'on { print $1; exit } $1 == "Principals:" { on = 1 }' <<<"${text}")"
+    # It goes into a script and into the ssh config, so a certificate with any other name stops here.
+    if [ -n "${CERT_USER}" ] && ! valid_user "${CERT_USER}"; then
+        die "the certificate in your key agent names an unexpected username, so nothing was written with it. Say so in #engineering on Slack."
+    fi
+    CERT_END="$(awk '$1 == "Valid:" { print $NF; exit }' <<<"${text}" | tr 'T' ' ')"
+    [ -n "${CERT_USER}" ]
+}
+
+# ~/.local/bin/telimatic-login: the same sign-in in one word, for the next day.
+login_cmd_file() {
+    LOGIN_CMD="${STEP_BIN_DIR}/telimatic-login"
+}
+
+login_cmd_install() {
+    login_cmd_file
+    if [ -e "${LOGIN_CMD}" ] && ! grep -qF -- "${LOGIN_CMD_MARK}" "${LOGIN_CMD}"; then
+        say "NOTE: ${LOGIN_CMD} exists and is not ours, so it was not changed, and ssh gets no lines that need it."
+        return 1
+    fi
+    mkdir -p "${STEP_BIN_DIR}"
+    {
+        printf '#!/usr/bin/env bash\n%s.\n' "${LOGIN_CMD_MARK}"
+        printf 'STEP=%q\nPROVISIONER=%q\nLOGIN_USER=%q\nCOMMENT=%q\nCA_URL=%q\nCA_ROOT=%q\n' \
+            "${STEP}" "$(login_provisioner)" "${LOGIN_USER}" "${CERT_COMMENT}" "${STEP_CA_URL}" "${STEP_ROOT}"
+        declare -f agent_takes_certificate
+        cat <<'CMD'
+# telimatic-login          a new certificate when yours has ended (one lasts 16 hours); --force: now
+# telimatic-login --auto   what ~/.ssh/config runs at each connection to one of our servers: exit 0 when
+#                          the key agent holds a valid certificate, and only with a person at a
+#                          terminal the browser for a new one. Else exit 1: ssh uses your own settings.
+set -u
+export LC_ALL=C
+PATH="${PATH:+${PATH}:}/usr/bin:/bin:/usr/sbin:/sbin"     # a GUI program can start ssh with less
+STATE="${HOME}/.cache/telimatic-login"
+
+tell() { printf 'telimatic-login: %s\n' "$*" >&2; }
+
+# A certificate of ours that has not ended (an agent can keep one that has).
+held() {
+    local line="" end="" now=""
+    ssh-add -l </dev/null 2>/dev/null | grep -q " ${COMMENT} (.*-CERT)" || return 1
+    now="$(date +%Y-%m-%dT%H:%M:%S)"
+    while IFS= read -r line; do
+        case "${line}" in *-cert-v01@openssh.com\ *" ${COMMENT}") ;; *) continue ;; esac
+        end="$(ssh-keygen -L -f - <<<"${line}" 2>/dev/null | awk '$1 == "Valid:" { print $NF; exit }')"
+        if [[ -n "${end}" && "${end}" > "${now}" ]]; then return 0; fi
+    done <<<"$(ssh-add -L </dev/null 2>/dev/null)"
+    return 1
+}
+
+# The command line of a process, and its parent. Linux has /proc, and maybe no ps; a Mac has ps.
+args_of() { if [ -r "/proc/$1/cmdline" ]; then tr '\0' ' ' < "/proc/$1/cmdline"; else ps -o args= -p "$1"; fi 2>/dev/null; }
+parent_of() { if [ -r "/proc/$1/status" ]; then awk '$1 == "PPid:" { print $2 }' "/proc/$1/status"; else ps -o ppid= -p "$1" | tr -d ' '; fi 2>/dev/null; }
+started_of() { if [ -r "/proc/$1/stat" ]; then awk '{ print $22 }' "/proc/$1/stat"; else ps -o lstart= -p "$1"; fi 2>/dev/null; }
+
+# Is a person at a terminal waiting for this ssh? Not when ssh's errors go to a file or a program
+# (ansible, cron, a GUI program, VS Code), in a session on another computer (no browser there), or
+# when the ssh command says BatchMode, or -G or -O (it logs in nowhere).
+person() {
+    [ "${TELIMATIC_LOGIN_AUTO:-}" != no ] && [ "${GIT_TERMINAL_PROMPT:-1}" != 0 ] || return 1
+    [ -t 2 ] && [ -z "${SSH_CONNECTION:-}" ] || return 1
+    local p="${PPID}" args="" n=0
+    while :; do
+        args="$(args_of "${p}")" || return 1
+        case "${args%% *}" in ssh|*/ssh) break ;; esac
+        n=$((n + 1))
+        [ "${n}" -lt 4 ] || return 1
+        p="$(parent_of "${p}")"
+        [ -n "${p}" ] || return 1
+    done
+    SSH_PID="${p}"
+    local asks=' -[46AaCfgKkMNnqsTtVvXxYy]*(G|O ?[a-z]+)( |$)' batch='[Bb][Aa][Tt][Cc][Hh][Mm][Oo][Dd][Ee][ =]+[Yy]'
+    [[ ! "${args}" =~ ${asks} && ! "${args}" =~ ${batch} ]]
+}
+
+ca_answers() {
+    command -v curl >/dev/null 2>&1 &&
+        curl -fsS -o /dev/null --connect-timeout 2 --max-time 2 --cacert "${CA_ROOT}" "${CA_URL}/health" </dev/null >/dev/null 2>&1
+}
+
+sign_in() { "${STEP}" ssh login --provisioner "${PROVISIONER}" --principal "${LOGIN_USER}" --comment "${COMMENT}" "$@"; }
+
+# One sign-in at a time: the others wait for it. step itself gives up after 2 minutes.
+lock() {
+    local pid="" n=0
+    until mkdir "${STATE}/lock" 2>/dev/null; do
+        pid="$(cat "${STATE}/lock/pid" 2>/dev/null)"
+        if [ -n "${pid}" ] && ! kill -0 "${pid}" 2>/dev/null; then rm -rf "${STATE:?}/lock"; continue; fi
+        if [ "${n}" -ge 150 ]; then
+            if [ -n "${pid}" ]; then
+                tell "another ssh still holds the sign-in, so ssh goes on with your own settings. To sign in now: telimatic-login"
+                return 1
+            fi
+            rm -rf "${STATE:?}/lock"
+            n=0
+            continue
+        fi
+        [ "${n}" -gt 0 ] || tell "another ssh is signing in; this one waits for it."
+        sleep 1
+        n=$((n + 1))
+    done
+    trap 'rm -rf "${STATE:?}/lock"' EXIT
+    trap 'exit 130' INT TERM HUP
+    echo "$$" > "${STATE}/lock/pid"
+}
+
+# No new try while the file "pause" says so: until the time in it, 1 minute after a refused sign-in; or,
+# with "nobody" in it, until a certificate is there again, because nobody answered the browser (a
+# program that runs ssh in a terminal at night must not open one again and again).
+paused() {
+    local t=""
+    t="$(cat "${STATE}/pause" 2>/dev/null)"
+    case "${t}" in nobody) return 0 ;; ""|*[!0-9]*) return 1 ;; esac
+    [ "$(date +%s)" -lt "${t}" ]
+}
+
+auto() {
+    if held; then
+        [ ! -e "${STATE}/pause" ] || rm -f "${STATE}/pause"
+        return 0
+    fi
+    person || return 1
+    mkdir -p "${STATE}/asked" 2>/dev/null || return 1
+    # ssh runs this in both of its readings of the file: the second time for the same ssh, it asks nothing
+    # and says nothing (a sign-in that worked the first time is "held" above).
+    local began="" mark="${STATE}/asked/${SSH_PID}"
+    began="$(started_of "${SSH_PID}")"
+    if [ -n "${began}" ] && [ "$(cat "${mark}" 2>/dev/null)" = "${began}" ]; then return 1; fi
+    find "${STATE}/asked" -type f -mmin +60 -exec rm -f {} + 2>/dev/null
+    [ -z "${began}" ] || echo "${began}" > "${mark}"
+    if ! paused; then
+        lock || return 1
+        held && return 0
+    fi
+    if paused; then
+        tell "the last sign-in did not work, so ssh goes on with your own settings. To try again now: telimatic-login"
+        return 1
+    fi
+    if ! ca_answers; then
+        tell "no valid certificate, and the login server does not answer (is WARP on?). ssh goes on with your own settings."
+        return 1
+    fi
+    local start="" end=""
+    start="$(date +%s)"
+    TMPDIR_SELF="$(mktemp -d)" || return 1
+    if ! agent_takes_certificate; then
+        rm -rf "${TMPDIR_SELF:?}"
+        echo "$((start + 60))" > "${STATE}/pause"
+        tell "the key agent of this terminal cannot hold a certificate. Run the setup script again: it says what to do."
+        return 1
+    fi
+    rm -rf "${TMPDIR_SELF:?}"
+    tell "no valid certificate: a browser opens for the next one. Choose your Google account for our servers. (Ctrl-C stops. ssh <other name>@<server> does not ask.)"
+    sign_in </dev/null >&2 || true
+    if held; then
+        rm -f "${STATE}/pause"
+        return 0
+    fi
+    end="$(date +%s)"
+    if [ "$((end - start))" -ge 110 ]; then     # step gives up after 2 minutes
+        echo nobody > "${STATE}/pause"
+        tell "nobody answered the browser. ssh goes on with your own settings, and opens no browser until you ran telimatic-login."
+        return 1
+    fi
+    echo "$((end + 60))" > "${STATE}/pause"
+    tell "the sign-in did not work. ssh goes on with your own settings. To try again: telimatic-login"
+    return 1
+}
+
+if [ "${1:-}" = "--auto" ]; then
+    auto
+    exit
+fi
+if ! "${STEP}" ca health >/dev/null 2>&1; then
+    echo "The login server does not answer. Turn on WARP (Cloudflare One), then run telimatic-login again."
+    exit 1
+fi
+sign_in "$@" || exit
+if ! held; then
+    echo "Sign-in FAILED: the key agent of this terminal holds no certificate (SSH_AUTH_SOCK=${SSH_AUTH_SOCK:-empty})."
+    echo "The 1Password agent cannot hold one. Run the setup script again: it says what to do."
+    exit 1
+fi
+rm -f "${STATE}/pause"
+CMD
+    } > "${TMPDIR_SELF:?}/telimatic-login"
+    install -m 0755 "${TMPDIR_SELF:?}/telimatic-login" "${LOGIN_CMD}"
+}
+
+login_cmd_uninstall() {
+    login_cmd_file
+    if [ -f "${LOGIN_CMD}" ] && grep -qF -- "${LOGIN_CMD_MARK}" "${LOGIN_CMD}"; then
+        rm -f "${LOGIN_CMD}"
+        rm -rf "${HOME:?}/.cache/telimatic-login"
+        say "telimatic-login: removed."
+    fi
+}
+
+# Can the key agent hold a certificate? A throw-away key and certificate go in and come out again,
+# BEFORE the browser opens. 1Password's agent takes none. No ssh-keygen: not checked.
+agent_takes_certificate() {
+    local k="${TMPDIR_SELF:?}/agent-test" rc=1
+    rm -f "${k}" "${k}.pub" "${k}-cert.pub"
+    if ! ssh-keygen -q -t ecdsa -N '' -C telimatic-setup-test -f "${k}" </dev/null >/dev/null 2>&1 ||
+       ! ssh-keygen -q -s "${k}" -I test -n test -V +5m "${k}.pub" </dev/null >/dev/null 2>&1; then
+        return 0
+    fi
+    ssh-add -q -t 60 "${k}" </dev/null >/dev/null 2>&1 || true
+    if grep -qF -- "$(cut -d' ' -f2 "${k}-cert.pub")" <<<"$(ssh-add -L </dev/null 2>/dev/null)"; then rc=0; fi
+    ssh-add -q -d "${k}" </dev/null >/dev/null 2>&1 || true
+    return "${rc}"
+}
+
+agent_help() {
+    if [ "${OS}" = "Darwin" ]; then
+        say "  Your Mac has an agent that can. In this terminal, run:"
+        say "    export SSH_AUTH_SOCK=\"\$(launchctl getenv SSH_AUTH_SOCK)\""
+        say "  then run this script again. For new terminals: take the line that sets SSH_AUTH_SOCK out of your"
+        say "  shell's startup file (~/.zshrc). 1Password itself needs only its IdentityAgent line in ~/.ssh/config."
+    else
+        say "  Run eval \"\$(ssh-agent)\", then run this script again in the same terminal. The certificate is then"
+        say "  only in this terminal: other terminals and VS Code need an agent that your desktop starts."
+    fi
+}
+
+login_failed() {
+    say ""
+    say "Sign-in FAILED. What to do:"
+    if grep -qiE 'people list|only for an account of the|is not allowed|not authorized|lacked necessary authorization' "${LOGIN_OUT}"; then
+        say "  The Google account that you chose has no login on our servers."
+        say "  - Do you have more than one Google account? Run this again and choose the one that ends in @telimatic.com."
+        say "    (No list to choose from? Open the address above in a private browser window.)"
+        say "  - It was the right account? Say in #engineering on Slack which address you used."
+        say "  - You do not work at Telimatic? Run this again with --user ext-<your name>."
+    elif grep -qiE 'ssh.?agent' "${LOGIN_OUT}"; then
+        say "  The key agent of this terminal did not take the certificate (SSH_AUTH_SOCK=${SSH_AUTH_SOCK:-empty})."
+        agent_help
+    else
+        say "  - Did the browser open? If not, open the address above by hand, on this same computer."
+        say "  - Is WARP on? Then run this again. If it fails again, post the lines above in #engineering on Slack."
+    fi
+    say "  Your ssh works as it did before this sign-in: your own username, keys and key agent."
+    LOGIN_FAILED=1
 }
 
 login() {
     [ "${NO_LOGIN}" = 1 ] && return 0
-    if [ -z "${EMAIL}" ]; then
-        say "Sign-in: skipped (no email given). Later, with WARP on:"
-        say "  step ssh login <you>@telimatic.com --provisioner google --principal <your username>"
-        return 0
-    fi
     if [ -n "${STEP_OTHER_CA:-}" ]; then
         say "Sign-in: skipped, because step's settings point at another CA. With WARP on, run:"
         say "  $(login_command) --ca-url ${STEP_CA_URL} --root ${STEP_ROOT}"
         return 0
     fi
     if ! "${STEP}" ca health >/dev/null 2>&1 </dev/null; then
-        say "Sign-in: ${STEP_CA_URL} does not answer. Turn on WARP (Cloudflare One), then run:"
-        say "  $(login_command)"
+        say "Sign-in: ${STEP_CA_URL} does not answer. Turn on WARP (Cloudflare One), then run this script again."
         LOGIN_FAILED=1
         return 0
     fi
     if [ -z "${SSH_AUTH_SOCK:-}" ]; then
-        say "Sign-in: no SSH agent in this terminal (SSH_AUTH_SOCK is empty). Run eval \"\$(ssh-agent)\","
-        say "  then: $(login_command)"
+        say "Sign-in: no key agent in this terminal (SSH_AUTH_SOCK is empty)."
+        agent_help
         LOGIN_FAILED=1
         return 0
     fi
-    say "Sign-in: $(login_command)"
-    say "  A browser opens for the Google sign-in."
-    local rc=0
-    if have_tty; then
-        "${STEP}" ssh login "${EMAIL}" --provisioner "$(login_provisioner)" --principal "${LOGIN_USER}" </dev/tty || rc=$?
-    else
-        "${STEP}" ssh login "${EMAIL}" --provisioner "$(login_provisioner)" --principal "${LOGIN_USER}" </dev/null || rc=$?
+    if ! agent_takes_certificate; then
+        say "Sign-in: the key agent of this terminal cannot hold a certificate (SSH_AUTH_SOCK=${SSH_AUTH_SOCK})."
+        say "  The 1Password agent is one that cannot."
+        agent_help
+        LOGIN_FAILED=1
+        return 0
+    fi
+    # A name from an earlier run saves the first of two sign-ins.
+    ssh_config_file
+    if [ -z "${LOGIN_USER}" ]; then LOGIN_USER="$(ssh_config_user_line)"; fi
+    if [ -z "${LOGIN_USER}" ]; then LOGIN_USER="${SSH_CONFIG_USER_OLD:-}"; fi
+    say "Sign-in: a browser opens. Choose your Google account that ends in @telimatic.com."
+    say "  No password for our servers exists, and you do not need to know your username there."
+    local rc=0 told=""
+    login_once || rc=$?
+    if [ "${rc}" -ne 0 ]; then
+        told="$(login_told_user)"
+        if [ -n "${told}" ] && [ "${told}" != "${LOGIN_USER}" ]; then
+            say ""
+            say "The login server told us your username: \"${told}\". The browser opens ONE more time."
+            say "Choose the same Google account again."
+            LOGIN_USER="${told}"
+            rc=0
+            login_once || rc=$?
+        fi
     fi
     if [ "${rc}" -ne 0 ]; then
-        say ""
-        say "Sign-in FAILED (step exit ${rc}). The usual causes:"
-        say "  - the CA names your real username in its error (\"signs only the one principal X\"): run again with --user X;"
-        say "  - SSH_AUTH_SOCK is the 1Password agent, which cannot hold a certificate: run"
-        say "    eval \"\$(ssh-agent)\" in this terminal, then: $(login_command)"
-        LOGIN_FAILED=1
+        login_failed
         return 0
     fi
-    # Read it back: the agent must now hold a certificate.
-    local keys=""
-    keys="$(ssh-add -l </dev/null 2>/dev/null)" || true
-    if grep -q -- '-CERT)' <<<"${keys}"; then
-        say "Sign-in: done. The SSH agent holds your certificate. Log in with:"
-        say "  ssh ${LOGIN_USER}@<host>.telimatic.internal"
-        say "  (If ~/.ssh/config sets IdentityAgent, add -o IdentityAgent=SSH_AUTH_SOCK.)"
+    # Read it back: the agent must now hold the certificate, and the certificate says who we are.
+    if ! cert_read; then
+        login_failed
+        return 0
+    fi
+    LOGIN_USER="${CERT_USER}"
+    step_files
+    # The command first: the lines in the ssh config call it.
+    if login_cmd_install; then ssh_config_signed_in; fi
+    login_done
+    if [ -n "${VERIFY_HOST}" ]; then
+        say ""
+        say "The proof, one real login:"
+        verify_host || LOGIN_FAILED=1
+    fi
+}
+
+login_done() {
+    local next="telimatic-login"
+    on_path || next="${LOGIN_CMD}"
+    say ""
+    say "DONE. You are signed in. Your username on our servers is \"${LOGIN_USER}\"."
+    local server="<server>" at="" own_user="" own_agent="" own_left=""
+    if [ -n "${VERIFY_HOST}" ]; then server="${VERIFY_HOST%.telimatic.internal}"; fi
+    # No username in the ssh config (a file this script may not write), or an ssh that does not follow
+    # it: the username goes before the @.
+    if [ -z "$(ssh_config_user_line)" ] || [ -z "${SSH_FOLLOWS:-}" ]; then at="${LOGIN_USER}@"; fi
+    if [ -n "${at}" ] || [ "$(ssh_would_use "${server}" hostname)" != "${server}.telimatic.internal" ]; then
+        server="${server}.telimatic.internal"
+    fi
+    say "  Log in      : ssh ${at}${server}"
+    if [ -z "${at}" ]; then
+        say "                The short name works too, without .telimatic.internal: ssh <name>.<region>.oci"
+        say "                Every name <x>.<y>.oci or <x>.<y>.aws now goes to our servers. To keep one of your own,"
+        say "                add a Host line for it to ~/.ssh/config and run this again."
+    elif [ -n "$(ssh_config_user_line)" ]; then
+        say "  NOTE        : ssh does not follow the new lines in ${SSH_OURS} (it runs them with your shell,"
+        say "                ${SHELL:-unknown}), so write your username before the @."
+    fi
+    say "  Also for    : scp, rsync, git over ssh, VS Code Remote-SSH, and a jump:"
+    say "                ssh -J ${at}<server>.telimatic.internal ${at}<server>.telimatic.internal"
+    own_user="$(sed -n 's/^user //p' <<<"${OWN_SETTINGS}" | grep -vxF -- "${LOGIN_USER}" | tr '\n' ' ')" || true
+    own_agent="$(sed -n 's/^agent //p' <<<"${OWN_SETTINGS}" | tr '\n' ' ')"
+    if [ -n "${own_user}" ] && [ -z "${at}" ]; then
+        own_user="${own_user% }"
+        say "  Changed     : your own ssh config logs in to our servers as ${own_user}. While you are signed in, ssh"
+        say "                uses ${LOGIN_USER}. For the old one, write ${own_user%% *}@ before the server's name."
+    fi
+    if [ -n "${own_agent}" ] && [ -z "${at}" ]; then
+        say "  Changed     : while you are signed in, a login as ${LOGIN_USER} uses the keys of this terminal's key"
+        say "                agent, not those of ${own_agent% }."
+    fi
+    own_left="$(sed -n 's/^short //p' <<<"${OWN_SETTINGS}" | awk 'NR <= 5 { l = l $0 " " } END { if (NR > 5) l = l "and " NR - 5 " more "; print l }')"
+    if [ -n "${own_left}" ] && [ -z "${at}" ]; then
+        say "  Not changed : your own ssh config or known_hosts has these names, so they go where they went before:"
+        say "                ${own_left% }. If one of them is our server, type its full name."
+    fi
+    say "  Until       : ${CERT_END}."
+    if [ -z "${at}" ]; then
+        say "  After that  : ssh in a terminal opens the browser for the next certificate by itself. For VS Code or"
+        say "                another program with no terminal, run first: ${next}"
     else
-        say "Sign-in: step finished, but \`ssh-add -l\` lists no certificate. See docs/runbooks/ssh-certificates.md."
-        LOGIN_FAILED=1
+        say "  Then run    : ${next}"
+    fi
+    if [ "${CERT_POS}" -gt 4 ]; then
+        say "  WARNING     : your key agent offers ${CERT_POS} other keys before the certificate, and a server stops"
+        say "                after 3 to 6 tries (\"Too many authentication failures\"). If you see that, run"
+        say "                ssh-add -D (it empties the agent, no file is deleted), then ${next}."
     fi
 }
 
@@ -1140,6 +1674,7 @@ plan() {
         say "  2. step          : use ${STEP} ($(step_version_line "${STEP}")), no download."
     else
         local asset_line
+        [ -z "${STEP_TOO_OLD}" ] || say "  2. step          : ${STEP_TOO_OLD} is too old (no --comment); it stays as it is."
         if asset_line="$(step_asset)"; then
             say "  2. step          : download ${asset_line%% *} from github.com/smallstep/cli,"
             say "                     check its SHA-256 against ${asset_line##* },"
@@ -1176,9 +1711,11 @@ plan() {
     fi
     ssh_config_file
     if ssh_config_done; then
-        say "                     The strict host-key block is already at the top of ${SSH_CONFIG}, no change."
+        say "                     ${SSH_CONFIG} already reads our settings (${SSH_OURS}) at the top, no change."
     else
-        say "                     Put this block at the top of ${SSH_CONFIG} (the rest of the file stays as it is):"
+        say "                     Write ${SSH_OURS}, for our servers only:"
+        printf '%s\n' "${SSH_CONFIG_LINES}" | sed 's/^/                       | /'
+        say "                     Put these lines at the top of ${SSH_CONFIG} (the rest of the file stays as it is):"
         printf '%s\n' "${SSH_CONFIG_BLOCK}" | sed 's/^/                       | /'
     fi
     say "                     ssh matches it against the name you type: for an alias of your own that goes"
@@ -1186,12 +1723,14 @@ plan() {
     say "                     \"authenticity of host\" for one of our hosts, answer no and report it."
     if [ "${NO_LOGIN}" = 1 ]; then
         say "  5. sign-in       : skipped (--no-login)."
-    elif [ -n "${EMAIL}" ]; then
-        say "  5. sign-in       : $(login_command)  (a browser opens)"
-    elif [ "${ACTION}" = "show" ]; then
-        say "  5. sign-in       : ask your email and username, then run step ssh login (a browser opens)."
     else
-        say "  5. sign-in       : skipped (no email given)."
+        say "  5. sign-in       : a browser opens: choose your @telimatic.com Google account. No question is asked here."
+        say "                     Then, only when it worked: lines for your username and this terminal's key agent"
+        say "                     into our file above, which hold only while the certificate is there (16 hours),"
+        say "                     and the command telimatic-login into ${STEP_BIN_DIR}. Then \"ssh <name>.<region>.oci\" and"
+        say "                     \"ssh <name>.<region>.aws\" work with no .telimatic.internal, and ssh in a terminal opens the"
+        say "                     browser by itself when the certificate has ended."
+        [ -z "${VERIFY_HOST}" ] || say "                     At the end, one login to ${VERIFY_HOST} as the proof."
     fi
     say ""
 }
@@ -1205,12 +1744,17 @@ pause() {
 
 main() {
     parse_args "$@"
-    if [ -n "${VERIFY_HOST}" ] && [ "${ACTION}" != "verify" ]; then
-        die "--host works only with --verify."
+    if [ -n "${VERIFY_HOST}" ]; then
+        valid_host "${VERIFY_HOST}" || die "\"${VERIFY_HOST}\" is not a host name."
+        case "${ACTION}${NO_LOGIN}" in
+            verify*|show*|install0|step0) ;;
+            *) die "--host works only with a sign-in or with --verify." ;;
+        esac
     fi
     OS="$(uname -s)"
     STEP_BIN_DIR="${HOME}/.local/bin"
     STEP_OTHER_CA=""
+    OWN_SETTINGS=""
     LOGIN_FAILED=""
 
     # ALREADY ROOT MEANS NO sudo, AND THAT IS NOT A CONVENIENCE. Many Linux boxes
@@ -1241,6 +1785,7 @@ main() {
             if step_as_sudo; then
                 say "NOTE: run under sudo, so step's settings, the SSH host CA line and the SSH config block were not removed. Run this script again as yourself with --uninstall."
             else
+                login_cmd_uninstall
                 step_unconfig
                 host_ca_uninstall
                 ssh_config_uninstall
@@ -1254,7 +1799,6 @@ main() {
     esac
 
     if [ "${ACTION}" != "ca-only" ] && ! step_as_sudo; then
-        login_ask
         login_check_input
     fi
     plan
@@ -1262,6 +1806,11 @@ main() {
 
     if [ "${ACTION}" != "step" ]; then
         ca_install
+        # Here, not at the end: the last thing on the screen is how to log in.
+        say "Firefox keeps its own trust store and ignores the operating system's."
+        say "Set security.enterprise_roots.enabled to true in about:config, or import the"
+        say "certificate under Settings -> Privacy & Security -> Certificates -> Authorities."
+        say ""
     fi
     if [ "${ACTION}" != "ca-only" ]; then
         if step_as_sudo; then
@@ -1281,10 +1830,6 @@ main() {
         fi
     fi
 
-    say ""
-    say "Firefox keeps its own trust store and ignores the operating system's."
-    say "Set security.enterprise_roots.enabled to true in about:config, or import the"
-    say "certificate under Settings -> Privacy & Security -> Certificates -> Authorities."
     if [ -n "${LOGIN_FAILED}" ]; then
         exit 1
     fi

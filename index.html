@@ -144,11 +144,18 @@
   <h2>Team setup (CA, step CLI, SSH host trust, SSH certificate)</h2>
   <p>
     One command to log in to our servers with your Telimatic Google account. It also installs
-    the <code>step</code> CLI, adds our SSH host CA to <code>~/.ssh/known_hosts</code>, puts a short
-    block at the top of <code>~/.ssh/config</code> so ssh refuses a <code>*.telimatic.internal</code>
-    host whose key our CA did not sign (<code>StrictHostKeyChecking yes</code>), and signs
-    you in for an SSH certificate (16 hours). Turn on WARP first. You do not need the ansible
-    repository. It is new and not yet run on a real Mac or Windows PC; see the
+    the <code>step</code> CLI, adds our SSH host CA to <code>~/.ssh/known_hosts</code>, writes
+    <code>~/.ssh/telimatic_config</code>, which one line at the top of <code>~/.ssh/config</code> reads, so ssh
+    refuses a <code>*.telimatic.internal</code> host whose key our CA did not sign
+    (<code>StrictHostKeyChecking yes</code>; your settings for other hosts do not change), and signs
+    you in for an SSH certificate (16 hours). Turn on WARP first. A browser opens: choose your
+    Google account that ends in <code>@telimatic.com</code>. The first time it opens twice; choose
+    the same account again. You type no username: the script finds it and says it at the end, with the
+    command to log in. While you hold the certificate, <code>ssh &lt;server&gt;</code> uses that username;
+    without it your own ssh settings work as before. After 16 hours,
+    ssh in a terminal opens the browser for the next one (on Windows run <code>telimatic-login</code>).
+    Short names work: <code>ssh &lt;name&gt;.&lt;region&gt;.oci</code>. You do not need the ansible
+    repository. See what was tested in the
     <a href="https://github.com/Telimatic/get/blob/main/README.md">README</a>.
   </p>
   <p>macOS or Linux:</p>
@@ -162,16 +169,17 @@
     <code>&amp; ([scriptblock]::Create((irm https://get.telimatic.com/setup/telimatic-setup.ps1))) -CaOnly</code>.
   </p>
   <p>Check that each part is in place, and try one login (macOS or Linux; changes nothing):</p>
-  <pre><code>curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --user &lt;username&gt; --host &lt;host&gt;</code></pre>
+  <pre><code>curl -fsSL https://get.telimatic.com/setup/telimatic-setup.sh | bash -s -- --verify --host &lt;host&gt;</code></pre>
   <p>
     The SSH host CA line, to add by hand if you do not run the script:
     <a href="https://get.telimatic.com/ssh/known_hosts">ssh/known_hosts</a>
-    (key fingerprint <code>SHA256:Vg7bjM2AUVjUzv1JsCfBC3s+nGR3/ZF+o8BdBxaMoUQ</code>), and at the
-    top of <code>~/.ssh/config</code>:
+    (key fingerprint <code>SHA256:Vg7bjM2AUVjUzv1JsCfBC3s+nGR3/ZF+o8BdBxaMoUQ</code>). Put these two lines
+    into a new file, <code>~/.ssh/telimatic_hosts</code>:
   </p>
   <pre><code>Host *.telimatic.internal
-    StrictHostKeyChecking yes
-Host *</code></pre>
+    StrictHostKeyChecking yes</code></pre>
+  <p>And this line at the top of <code>~/.ssh/config</code>:</p>
+  <pre><code>Include ~/.ssh/telimatic_hosts</code></pre>
 
   <h2>The certificate</h2>
   <table>
