@@ -30,13 +30,14 @@ session has no terminal (start_new_session), so no question is asked. It asserts
   - a bad --user value is refused before anything is written;
   - the sign-in asks nothing: the username comes from the login server's refusal (the fake step
     refuses as the CA's template does), then from the certificate, which the real ssh-keygen
-    makes and reads; it goes into the ~/.ssh/config block, in lines that hold only while the certificate
+    makes and reads; it goes into our file ~/.ssh/telimatic_config, in lines that hold only while the certificate
     is in the (real) ssh-agent, so a failed sign-in changes no login; telimatic-login signs in again;
-  - part 4's ~/.ssh/config block: it goes at the TOP, above the person's own lines (the REAL
-    `ssh -G` on the temporary config then says strict for *.telimatic.internal and the person's
-    own value for other names), once; a block further down is moved back up; a broken block stops
-    the run with the file unchanged; --uninstall takes out exactly the block; --verify reads
-    `ssh -G` and fails when a line above the block wins;
+  - part 4's ssh settings: they are in ~/.ssh/telimatic_config, and an Include block at the TOP of
+    ~/.ssh/config reads them (the REAL `ssh -G` on the temporary config then says strict for
+    *.telimatic.internal, and prints for other hosts, byte for byte, what it printed before), once; a
+    block further down is moved back up; an older block that held the lines itself, with a closing
+    "Host *", is replaced; a broken block stops the run with the files unchanged; --uninstall takes
+    out exactly the block and our file; --verify reads `ssh -G` and fails when a line above the block wins;
   - static: both scripts pin the same step version, embed the same certificate as
     ca/telimatic-internal-root-ca.crt, and the .ps1 is ASCII and has
     no `exit` (inside `irm | iex` it would close the person's PowerShell window).
@@ -385,8 +386,9 @@ def case_show_writes_nothing(root):
          "--show names the sign-in and the command it installs\n" + r.stdout),
         (c.login_argv() is None, "--show does not sign in"),
         ("nothing was changed" in r.stdout, "--show says it changed nothing"),
-        ("| Host *.telimatic.internal\n" in r.stdout and "|     StrictHostKeyChecking yes\n" in r.stdout,
-         "--show prints the ~/.ssh/config block it would write\n" + r.stdout),
+        ("| Host *.telimatic.internal\n" in r.stdout and "|     StrictHostKeyChecking yes\n" in r.stdout
+         and f'| Include "{c.home}/.ssh/telimatic_config"\n' in r.stdout and "| Host *\n" not in r.stdout,
+         "--show prints our file and the ~/.ssh/config block it would write\n" + r.stdout),
     ]
 
 
@@ -458,17 +460,17 @@ def case_wrong_username_is_corrected(root):
 
 
 def case_second_login_needs_one_browser(root):
-    """The username that the first run wrote into ~/.ssh/config saves the second run the first,
+    """The username that the first run wrote into our ssh file saves the second run the first,
     refused, sign-in."""
     c = Case(root)
     c.run("--step", FAKE_CA_USER="jsmith")
-    cfg = c.read(".ssh/config")
+    cfg = ssh_files(c)
     n = len(c.logins())
     r = c.run("--step", FAKE_CA_USER="jsmith")
     return [
         (n == 2, f"control: the first run signs in twice ({n})"),
         (r.returncode == 0 and c.logins()[n:] == [FIRST_LOGIN + " --principal jsmith"], f"the second run once: {c.logins()[n:]}\n" + out_of(r)),
-        (c.read(".ssh/config") == cfg and cfg.count(b"User jsmith") == 1, f"~/.ssh/config stays as it is\n{cfg.decode()}"),
+        (ssh_files(c) == cfg and cfg[1].count("User jsmith") == 1, f"both files stay as they are\n{cfg}"),
     ]
 
 
@@ -525,8 +527,8 @@ def case_failed_sign_in_changes_no_login(root):
         c = Case(os.path.join(root, str(len(checks))))
         before = own_config(c)
         r = c.run("--step", *args, FAKE_CA_USER="sam", **env)
-        text = c.read(".ssh/config").decode()
-        checks.append((own_view(c) == before and text == SSH_CONFIG_BLOCK + OWN_CONFIG.format(inc=os.path.join(c.home, ".ssh/more")),
+        text = ssh_files(c)
+        checks.append((own_view(c) == before and text == (ssh_block(c) + OWN_CONFIG.format(inc=os.path.join(c.home, ".ssh/more")), SSH_OURS),
                        f"no certificate ({args or env}): username, agent and keys as before; only the strict host-key lines are new\n{text}\n" + out_of(r)))
         checks.append((r.returncode == (0 if args else 1), f"and exit {r.returncode}"))
     return checks
@@ -538,7 +540,7 @@ def case_certificate_names_are_checked(root):
     for name in ('a;touch$IFS$HOME/PWNED;#', 'a"b', "-oProxyCommand", "Sam", "a$(id)"):
         c = Case(os.path.join(root, str(len(checks))))
         r = c.run("--step", "--user", "sam", FAKE_CERT_NAME=name)
-        checks.append((r.returncode == 1 and "unexpected username" in r.stderr and c.read(".ssh/config").decode() == SSH_CONFIG_BLOCK
+        checks.append((r.returncode == 1 and "unexpected username" in r.stderr and ssh_files(c) == (ssh_block(c), SSH_OURS)
                        and not os.path.exists(os.path.join(c.home, ".local/bin/telimatic-login")),
                        f"a certificate for {name!r}: exit 1, nothing written with it\n" + out_of(r)))
     return checks
@@ -801,19 +803,19 @@ def case_own_short_names_stay(root):
     write_home(c, ".ssh/config", own)
     write_home(c, ".ssh/known_hosts", f"bastion.client.aws,192.0.2.8 {key}ours.example.oci {key}[ours.example.oci.telimatic.internal]:2222 {key}")
     c.first = c.run("--step", "--host", "db.corp.aws", FAKE_CA_USER="jsmith")
-    names, text = view(c), c.read(".ssh/config")
+    names, text = view(c), ssh_files(c)
     again = c.run("--step", "--no-login")
     return [
-        (names == want, f"a name that the person has keeps its place: {names}\n{text.decode()}"),
+        (names == want, f"a name that the person has keeps its place: {names}\n{text}"),
         (all(n in c.first.stdout.partition("Not changed")[2].partition("Until")[0] for n in ("*.lab.aws", "*.prod.aws", "bastion.client.aws", "db.corp.aws", "and 1 more")),
          "the run names them, five at most\n" + c.first.stdout),
         ("ssh db.corp.aws.telimatic.internal\n" in c.first.stdout, "the command to log in has the full name for a name that was left out\n" + c.first.stdout),
-        (again.returncode == 0 and c.read(".ssh/config") == text and "nothing to do" in again.stdout, "a later run without a sign-in keeps the lines\n" + out_of(again)),
+        (again.returncode == 0 and ssh_files(c) == text and "nothing to do" in again.stdout, "a later run without a sign-in keeps the lines\n" + out_of(again)),
     ]
 
 
 def case_own_full_name_lines(root):
-    """ssh matches "Host" with the name that was typed. The block makes ssh read the file again under the
+    """ssh matches "Host" with the name that was typed. Our lines make ssh read the file again under the
     full name, so a person's own lines for our full names hold for a short name too, with a certificate
     and without one."""
     own = "host *.oci.telimatic.internal db.example.org\n    User blue\n    Port 2222\n"
@@ -841,7 +843,7 @@ def case_blake_canonicalize_lines(root):
     r = c.run("--step", FAKE_CA_USER="jsmith")
     after = {n: ssh_config_of(c, n)["hostname"] for n in names}
     short = ssh_config_of(c, SHORT)
-    text = c.read(".ssh/config")
+    text = ssh_files(c)
     again = c.run("--step", FAKE_CA_USER="jsmith")
     # The real ssh on a terminal, with no certificate: the short name, the full name and the person's own alias
     # each open one browser and log in as our user (ssh runs the line in its second reading for the alias).
@@ -855,29 +857,34 @@ def case_blake_canonicalize_lines(root):
         (all(s[:2] == ("jsmith@" + FULL, 1) and s[2].count("a browser opens") == 1 for s in signed.values()),
          f"no certificate: one browser each, said once, then our user: {signed}"),
         (held[:2] == ("jsmith@" + FULL, 0), f"the alias with a certificate: our user, no browser: {held}"),
-        (r.returncode == 0 and text.decode().endswith(own) and after == before, f"own names go where they went before: {before} {after}\n" + out_of(r)),
+        (r.returncode == 0 and text[0] == ssh_block(c) + own and after == before, f"own names go where they went before: {before} {after}\n" + out_of(r)),
         ((short["hostname"], short["user"], short["port"], short["stricthostkeychecking"]) == (FULL, "jsmith", "2222", "true"),
          f"a short name: the full name, our username, the person's own port, strict host keys: {short}"),
-        (again.returncode == 0 and c.read(".ssh/config") == text, "a second run writes the same file\n" + out_of(again)),
+        (again.returncode == 0 and ssh_files(c) == text, "a second run writes the same files\n" + out_of(again)),
     ]
 
 
 def case_older_block(root):
-    """A block with a username and without today's Match line: it becomes the strict one, with no login
-    line, and the username in it still saves the next run one of the two sign-ins."""
+    """An older run wrote our lines into ~/.ssh/config itself, with a closing "Host *". A run now moves them
+    to our file and takes that "Host *" out; the person's lines stay. A username without today's Match line
+    leaves the strict lines alone, and it still saves the next run one of the two sign-ins."""
     checks = []
-    for name, more in [("plain", "    User jsmith\n    IdentityAgent SSH_AUTH_SOCK\n"),
+    for name, more in [("strict only", ""), ("plain", "    User jsmith\n    IdentityAgent SSH_AUTH_SOCK\n"),
                        ("another Match", 'Match host *.telimatic.internal exec "ssh-add -l | grep -q telimatic-ssh"\n    User jsmith\n')]:
-        old = SSH_CONFIG_BLOCK.replace("Host *\n", more + "Host *\n")
+        old = OLD_SSH_BLOCK.replace("Host *\n", more + "Host *\n")
         c = Case(os.path.join(root, name.replace(" ", "-")))
-        write_home(c, ".ssh/config", old + "Host a\n    User al\n")
+        own = "ServerAliveInterval 30\nHost a\n    User al\n"
+        write_home(c, ".ssh/config", old + own)
+        before = [ssh_g_text(c, n) for n in OTHER_HOSTS]
         r = c.run("--step", "--no-login")
-        checks.append((r.returncode == 0 and c.read(".ssh/config").decode() == SSH_CONFIG_BLOCK + "Host a\n    User al\n",
-                       f"{name}, no sign-in: the strict block\n{c.read('.ssh/config').decode()}\n" + out_of(r)))
+        checks.append((r.returncode == 0 and ssh_files(c) == (ssh_block(c) + own, SSH_OURS),
+                       f"{name}, no sign-in: the strict lines, in our file\n{ssh_files(c)}\n" + out_of(r)))
+        checks.append(([ssh_g_text(c, n) for n in OTHER_HOSTS] == before, f"{name}: ssh -G for other hosts prints what it printed with the older block"))
         write_home(c, ".ssh/config", old)
         r = c.run("--step", FAKE_CA_USER="jsmith")
-        checks.append((r.returncode == 0 and c.logins() == [FIRST_LOGIN + " --principal jsmith"] and ssh_g(c, FULL, "user") == "jsmith",
-                       f"{name}, with a sign-in: one browser: {c.logins()}\n" + out_of(r)))
+        first = [FIRST_LOGIN] if not more else []
+        checks.append((r.returncode == 0 and c.logins() == first + [FIRST_LOGIN + " --principal jsmith"] and ssh_g(c, FULL, "user") == "jsmith",
+                       f"{name}, with a sign-in: one browser when the username was there: {c.logins()}\n" + out_of(r)))
     return checks
 
 
@@ -967,12 +974,12 @@ def case_login_command_not_ours(root):
     c = Case(root)
     path = write_home(c, ".local/bin/telimatic-login", "#!/bin/sh\necho mine\n", 0o755)
     r1 = c.run("--step", "--user", "sam")
-    before = c.read(".ssh/config").decode()
+    before = ssh_files(c)
     r2 = c.run("--uninstall")
     return [(r1.returncode == 0 and "is not ours" in r1.stdout and os.path.exists(path) and c.read(".local/bin/telimatic-login") == b"#!/bin/sh\necho mine\n",
              "a telimatic-login that is not ours is never changed or removed\n" + out_of(r1) + out_of(r2)),
-            ("ssh sam@<server>.telimatic.internal" in r1.stdout and "Match" not in r1.stdout and before == SSH_CONFIG_BLOCK,
-             "and ssh gets no line that would run it; the command to log in names the user\n" + r1.stdout + before)]
+            ("ssh sam@<server>.telimatic.internal" in r1.stdout and "Match" not in r1.stdout and before == (ssh_block(c), SSH_OURS),
+             f"and ssh gets no line that would run it; the command to log in names the user\n{r1.stdout}{before}")]
 
 
 def case_second_run_changes_nothing(root):
@@ -1032,7 +1039,7 @@ def case_login_failure_fails(root):
         c = Case(os.path.join(root, str(len(checks))))
         r = c.run("--step", "--user", "sam", FAKE_LOGIN_SAYS=says, **env)
         checks.append((r.returncode == 1 and want in r.stdout and "DONE. You are signed in" not in r.stdout
-                       and "User sam" not in c.read(".ssh/config").decode() and not any("telimatic-login" in f for f in c.files()),
+                       and "User sam" not in "".join(ssh_files(c)) and not any("telimatic-login" in f for f in c.files()),
                        f"a sign-in that fails ({says or env}): exit 1, says {want!r}, writes no username\n" + out_of(r)))
         checks.append((len(c.logins()) <= 1, f"and no second browser: {c.logins()}"))
     return checks
@@ -1275,12 +1282,22 @@ def case_uninstall_host_ca(root):
     ]
 
 
-# ---- Part 4, the ~/.ssh/config block (StrictHostKeyChecking yes for *.telimatic.internal) ----
-SSH_CONFIG_BLOCK = ("# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>\n"
-                    "Host *.telimatic.internal\n"
-                    "    StrictHostKeyChecking yes\n"
-                    "Host *\n"
-                    "# <<< telimatic-setup <<<\n")
+# ---- Part 4, our ssh settings (StrictHostKeyChecking yes for *.telimatic.internal) ----
+SSH_BEGIN = "# >>> telimatic-setup: refuse an unknown host key for *.telimatic.internal (get.telimatic.com/setup) >>>\n"
+SSH_END = "# <<< telimatic-setup <<<\n"
+STRICT = "Host *.telimatic.internal\n    StrictHostKeyChecking yes\n"
+SSH_OURS = "# written by telimatic-setup (get.telimatic.com/setup): ssh settings for our servers only\n" + STRICT
+OLD_SSH_BLOCK = SSH_BEGIN + STRICT + "Host *\n" + SSH_END     # what a run before 2026-12-22 wrote into ~/.ssh/config
+
+
+def ssh_block(c):
+    """The block at the top of ~/.ssh/config: it reads our file, and holds no "Host" line."""
+    return SSH_BEGIN + f'Include "{c.home}/.ssh/telimatic_config"\n' + SSH_END
+
+
+def ssh_files(c):
+    """The text of ~/.ssh/config and of our file."""
+    return c.read(".ssh/config").decode(), c.read(".ssh/telimatic_config").decode()
 
 
 def ssh_config_of(c, name):
@@ -1291,6 +1308,14 @@ def ssh_config_of(c, name):
                          env=dict(c.env, SHELL="/bin/sh"), capture_output=True, text=True,
                          stdin=subprocess.DEVNULL, timeout=60).stdout
     return dict(l.split(" ", 1) for l in out.splitlines() if " " in l)
+
+
+def ssh_g_text(c, name):
+    """Every line of the REAL `ssh -G NAME` with the case's ~/.ssh/config."""
+    cfg = os.path.join(c.home, ".ssh/config")
+    r = subprocess.run([REAL_SSH, "-G", "-F", cfg if os.path.exists(cfg) else "/dev/null", name], env=dict(c.env, SHELL="/bin/sh"),
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    return r.stdout if r.returncode == 0 else f"exit {r.returncode}: {r.stderr}"
 
 
 def ssh_g(c, name, key="stricthostkeychecking"):
@@ -1306,11 +1331,45 @@ def write_home(c, rel, text, mode=0o600):
     return path
 
 
+OTHER_HOSTS = ("other.example.org", "a", "gh", "x.lab.aws", "deploy@build.example.net")
+
+
+def case_other_hosts_do_not_change(root):
+    """A person's other ssh hosts must not change at all: all that the real `ssh -G` prints for them is
+    the same before the run, after it, after a sign-in, and after --uninstall. The person's file starts
+    with lines that have no "Host" above them: a "Host" line of ours in that file would take those lines
+    away from the other hosts."""
+    c = Case(root)
+    more = write_home(c, ".ssh/more", "Host x.lab.aws\n    HostName lab.example.org\n")
+    own = ("User bob\nServerAliveInterval 30\nIdentityFile ~/.ssh/id_work\nIdentityFile ~/.ssh/id_old\n" f"Include {more}\n"
+           "Host a\n    User al\n    Port 2222\nHost gh\n    HostName github.com\n    IdentitiesOnly yes\n"
+           "Match host build.example.net user deploy\n    ProxyJump jump.example.org\nHost *\n    Compression yes\n    ForwardAgent yes\n")
+    write_home(c, ".ssh/config", own)
+    before = {n: ssh_g_text(c, n) for n in OTHER_HOSTS}
+    ours = ssh_g_text(c, FULL)
+    runs = {}
+    for step, args in (("the strict lines", ("--step", "--no-login")), ("a sign-in", ("--step",))):
+        runs[step] = (c.run(*args, FAKE_CA_USER="jsmith").returncode, {n: ssh_g_text(c, n) for n in OTHER_HOSTS}, ssh_g(c, FULL), ssh_g(c, FULL, "user"), ssh_files(c)[0])
+    out = c.run("--uninstall")
+    return [
+        ("user bob\n" in before["other.example.org"] and "serveraliveinterval 30\n" in before["gh"] and "proxyjump jump.example.org\n" in before["deploy@build.example.net"],
+         f"control: the person's own lines count for other hosts\n{before}"),
+        *[(rc == 0 and after == before, f"after {step}, ssh -G for {len(before)} other hosts prints the same, line for line: {[n for n in before if after[n] != before[n]]}")
+          for step, (rc, after, _, _, _) in runs.items()],
+        ([r[2:4] for r in runs.values()] == [("true", "bob"), ("true", "jsmith")] and "stricthostkeychecking ask\n" in ours,
+         f"control: for our server it changed: {[r[2:4] for r in runs.values()]}"),
+        (all(r[4] == ssh_block(c) + own for r in runs.values()), "the person's file gets the Include block and no Host line"),
+        (out.returncode == 0 and {n: ssh_g_text(c, n) for n in OTHER_HOSTS} == before and ssh_g_text(c, FULL) == ours
+         and c.read(".ssh/config").decode() == own and ".ssh/telimatic_config" not in c.files(),
+         "after --uninstall, all is as it was, and our file is gone\n" + out_of(out)),
+    ]
+
+
 def case_ssh_config_block_on_top(root):
     """The block goes at the TOP of ~/.ssh/config, above a person's own GLOBAL lines (no Host line
     first) that turn host-key checking off; the real ssh then refuses an unknown key for
-    *.telimatic.internal only, and the person's global lines still hold for every other host (the
-    block's closing "Host *" is what keeps them global). A second run leaves the file as it is."""
+    *.telimatic.internal only, and the person's global lines still hold for every other host (ssh
+    keeps the "Host" lines of an included file inside it). A second run leaves the files as they are."""
     c = Case(root)
     own = "User bob\nProxyJump jump.example.org\nStrictHostKeyChecking no\nServerAliveInterval 30"   # no final newline
     path = write_home(c, ".ssh/config", own, 0o640)
@@ -1323,7 +1382,7 @@ def case_ssh_config_block_on_top(root):
         (REAL_SSH != "", "an OpenSSH client is installed (the rig asks the real ssh -G)"),
         (before == "false", f"control: the person's own config turns checking off for every host ({before})"),
         (r1.returncode == 0 and r2.returncode == 0, "two --step runs exit 0\n" + out_of(r1) + out_of(r2)),
-        (after1 == (SSH_CONFIG_BLOCK + own + "\n").encode(), f"the block, then the person's lines:\n{after1!r}"),
+        (after1 == (ssh_block(c) + own + "\n").encode(), f"the block, then the person's lines:\n{after1!r}"),
         (ssh_g(c, "host1.telimatic.internal") == "true", "ssh -G: strict for a *.telimatic.internal name"),
         (ssh_g(c, "other.example.org") == "false", "ssh -G: the person's own setting still holds for other names"),
         ((ssh_g(c, "other.example.org", "user"), ssh_g(c, "other.example.org", "proxyjump")) == ("bob", "jump.example.org"),
@@ -1331,19 +1390,36 @@ def case_ssh_config_block_on_top(root):
         (os.stat(path).st_mode & 0o777 == 0o640, "the file keeps its mode"),
         (c.read(".ssh/config") == after1 and os.stat(path).st_mtime_ns == 1_000_000_000,
          "a second run rewrites nothing (same bytes, same mtime)"),
-        ("already at the top" in r2.stdout, "the second run says the block is already there\n" + r2.stdout),
+        ("already reads our settings" in r2.stdout, "the second run says that all is already there\n" + r2.stdout),
     ]
 
 
 def case_ssh_config_new_file(root):
     c = Case(root)
     r = c.run("--step", "--no-login")
-    path = os.path.join(c.home, ".ssh/config")
-    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else None
+    paths = [os.path.join(c.home, ".ssh", n) for n in ("config", "telimatic_config")]
+    modes = [oct(os.stat(p).st_mode & 0o777) if os.path.exists(p) else None for p in paths]
     return [
-        (r.returncode == 0 and c.read(".ssh/config") == SSH_CONFIG_BLOCK.encode(),
-         f"with no ~/.ssh/config, it is made and holds the block only: {c.read('.ssh/config')!r}\n" + out_of(r)),
-        (mode == 0o600, f"a new ~/.ssh/config is mode 0600 ({oct(mode) if mode is not None else None})"),
+        (r.returncode == 0 and ssh_files(c) == (ssh_block(c), SSH_OURS),
+         f"with no ~/.ssh/config, it is made and holds the block only: {ssh_files(c)}\n" + out_of(r)),
+        (modes == ["0o600"] * 2, f"both new files are mode 0600 ({modes})"),
+        ([f for f in c.files() if f.startswith(".ssh/telimatic_config")] == [".ssh/telimatic_config"], "no half-written copy of our file stays"),
+    ]
+
+
+def case_ssh_own_file_of_that_name(root):
+    """A ~/.ssh/telimatic_config that this script did not write is the person's: the run stops, says
+    what to do, and changes neither file; --uninstall leaves it."""
+    c = Case(root)
+    write_home(c, ".ssh/config", "Host a\n    User al\n")
+    write_home(c, ".ssh/telimatic_config", "Host b\n    User bo\n")
+    before = ssh_files(c)
+    r = c.run("--step", "--no-login")
+    after = ssh_files(c)
+    out = c.run("--uninstall")
+    return [
+        (r.returncode != 0 and "is not a file of this script" in r.stderr and after == before, f"stops, both files as they were: {after}\n" + out_of(r)),
+        (out.returncode == 0 and ssh_files(c) == before, "--uninstall leaves the person's file\n" + out_of(out)),
     ]
 
 
@@ -1352,12 +1428,13 @@ def case_ssh_config_block_moved_to_top(root):
     run moves it back to the top, once."""
     c = Case(root)
     above = "Host *.telimatic.internal\n    StrictHostKeyChecking ask\n"
-    write_home(c, ".ssh/config", above + SSH_CONFIG_BLOCK + "Host b\n    User bo\n")
+    write_home(c, ".ssh/config", above + ssh_block(c) + "Host b\n    User bo\n")
+    write_home(c, ".ssh/telimatic_config", SSH_OURS)
     before = ssh_g(c, "host1.telimatic.internal")
     r = c.run("--step", "--no-login")
     return [
         (before == "ask", f"control: the line above the block wins while the block is not first ({before})"),
-        (r.returncode == 0 and c.read(".ssh/config") == (SSH_CONFIG_BLOCK + above + "Host b\n    User bo\n").encode(),
+        (r.returncode == 0 and c.read(".ssh/config") == (ssh_block(c) + above + "Host b\n    User bo\n").encode(),
          f"the block is moved to the top, and the other lines keep their order:\n{c.read('.ssh/config')!r}\n" + out_of(r)),
         (ssh_g(c, "host1.telimatic.internal") == "true", "ssh -G: strict again"),
     ]
@@ -1367,13 +1444,13 @@ def case_ssh_config_broken_block_refused(root):
     """A start line with no end line (or the end first) would make a rewrite drop the person's lines:
     the run stops, names the fix, and leaves the file byte for byte."""
     checks = []
-    for name, text in [("start only", SSH_CONFIG_BLOCK.splitlines()[0] + "\nHost a\n    User al\n"),
-                       ("end first", "# <<< telimatic-setup <<<\nHost a\n" + SSH_CONFIG_BLOCK.splitlines()[0] + "\nHost b\n")]:
+    for name, text in [("start only", SSH_BEGIN + "Host a\n    User al\n"),
+                       ("end first", SSH_END + "Host a\n" + SSH_BEGIN + "Host b\n")]:
         c = Case(os.path.join(root, name.replace(" ", "-")))
         write_home(c, ".ssh/config", text)
         r = c.run("--step", "--no-login")
         checks.append((r.returncode != 0 and "broken telimatic-setup block" in r.stderr + r.stdout
-                       and c.read(".ssh/config") == text.encode(),
+                       and c.read(".ssh/config") == text.encode() and ".ssh/telimatic_config" not in c.files(),
                        f"{name}: refused, file unchanged\n" + out_of(r)))
     return checks
 
@@ -1384,13 +1461,13 @@ def case_uninstall_ssh_config(root):
     own = "Host a\n    User al\n"
     path = write_home(c, ".ssh/config", own, 0o600)
     r1 = c.run("--step", "--no-login")
-    had = c.read(".ssh/config").startswith(SSH_CONFIG_BLOCK.encode())
+    had = ssh_files(c) == (ssh_block(c) + own, SSH_OURS)
     r2 = c.run("--uninstall")
     r3 = c.run("--uninstall")
     return [
         (r1.returncode == 0 and had, "--step added the block first\n" + out_of(r1)),
-        (r2.returncode == 0 and c.read(".ssh/config") == own.encode(),
-         f"--uninstall leaves the person's lines byte for byte:\n{c.read('.ssh/config')!r}\n" + out_of(r2)),
+        (r2.returncode == 0 and c.read(".ssh/config") == own.encode() and ".ssh/telimatic_config" not in c.files(),
+         f"--uninstall takes our file away and leaves the person's lines byte for byte:\n{c.read('.ssh/config')!r}\n" + out_of(r2)),
         (os.stat(path).st_mode & 0o777 == 0o600, "the file keeps its mode 0600"),
         (r3.returncode == 0 and "no telimatic-setup block" in r3.stdout, "a second --uninstall says there is nothing to remove\n" + out_of(r3)),
     ]
@@ -1423,7 +1500,7 @@ def case_stale_copy_stops(root):
     for rel, args in [(".ssh/config", ("--step", "--no-login")), (".ssh/config", ("--uninstall",)),
                       (".ssh/known_hosts", ("--step", "--no-login")), (".ssh/known_hosts", ("--uninstall",))]:
         c = Case(os.path.join(root, str(len(checks))))
-        write_home(c, rel, SSH_CONFIG_BLOCK if rel.endswith("config") else "")
+        write_home(c, rel, ssh_block(c) if rel.endswith("config") else "")
         write_home(c, rel + ".telimatic-setup.bak", "Host a\n    User al\n")
         before = (c.read(rel), c.read(rel + ".telimatic-setup.bak"))
         r = c.run(*args)
@@ -1435,21 +1512,28 @@ def case_stale_copy_stops(root):
 
 def case_readonly_config_goes_on(root):
     """A ~/.ssh/config this user may not write (a read-only link, as Nix home-manager makes): the
-    run prints the block to add by hand, leaves the file and no copy, and still signs in."""
+    run writes our file, prints the block to add by hand, leaves the config and no copy, and still signs in.
+    With the block there by hand, the next run has nothing to print, and the sign-in lines go into our file."""
     if os.geteuid() == 0:
         print("SKIP  case_readonly_config_goes_on: root may write a mode 0444 file (CI runs it as a normal user)")
         return []
     c = Case(root)
     path = write_home(c, ".ssh/config", "Host a\n    User al\n", 0o444)
     r = c.run("--step", "--user", "sam")
-    return [(r.returncode == 0 and "is not writable, so it was NOT changed" in r.stdout
-             and c.read(".ssh/config") == b"Host a\n    User al\n"
-             and not os.path.exists(path + ".telimatic-setup.bak") and c.login_argv() is not None,
-             "a read-only config: block printed, file unchanged, no copy, sign-in still runs\n" + out_of(r))]
+    same = c.read(".ssh/config") == b"Host a\n    User al\n"
+    os.chmod(path, 0o644)
+    write_home(c, ".ssh/config", ssh_block(c) + "Host a\n    User al\n", 0o444)
+    again = c.run("--step", "--user", "sam")
+    return [(r.returncode == 0 and "is not writable, so it was NOT changed" in r.stdout and f'    Include "{c.home}/.ssh/telimatic_config"\n' in r.stdout
+             and same and not os.path.exists(path + ".telimatic-setup.bak") and c.login_argv() is not None,
+             "a read-only config: block printed, file unchanged, no copy, sign-in still runs\n" + out_of(r)),
+            (again.returncode == 0 and "NOT changed" not in again.stdout and ssh_g(c, FULL) == "true" and ssh_g(c, FULL, "user") == "sam"
+             and ssh_files(c)[0] == ssh_block(c) + "Host a\n    User al\n",
+             f"with the block added by hand, ssh has the strict line and the username\n{ssh_files(c)}\n" + out_of(again))]
 
 
 def case_verify_alias(root):
-    """ssh matches our block against the name typed, so an alias of the person's own (Host b1 /
+    """ssh matches our lines against the name typed, so an alias of the person's own (Host b1 /
     HostName b1....telimatic.internal) is not covered: --verify names it and exits 1, and is ok
     again once the alias has its own StrictHostKeyChecking yes. An alias to another host is fine."""
     c = Case(root, uname=("Darwin", "arm64"), allow_sudo=True)
@@ -1586,26 +1670,28 @@ def case_static_pins_agree(root):
          "the .ps1's SSH host CA line is the one in ssh/known_hosts"),
         (f'HOST_CA_MARK="{HOST_CA_MARK}"' in sh and f"$TelimaticHostCaMark = '{HOST_CA_MARK}'" in ps1,
          "both scripts write the same comment line above it"),
-        (ssh_config_block_sh(sh) == SSH_CONFIG_BLOCK, "the .sh writes the ~/.ssh/config block this rig expects"),
-        (ssh_config_block_ps1(ps1) == SSH_CONFIG_BLOCK, "the .ps1 writes the same block"),
+        (ssh_lines_sh(sh) == (SSH_BEGIN, SSH_END, SSH_OURS), f"the .sh writes the ssh lines this rig expects: {ssh_lines_sh(sh)}"),
+        (ssh_lines_ps1(ps1) == (SSH_BEGIN, SSH_END, SSH_OURS), f"the .ps1 writes the same lines: {ssh_lines_ps1(ps1)}"),
+        (not re.search(r"^[^#\n]*\bHost \*(?![.\w])", sh, re.M) and not re.search(r"^[^#\n]*\bHost \*(?![.\w])", ps1, re.M),
+         "neither script writes a \"Host *\" line"),
     ]
 
 
-def ssh_config_block_sh(sh):
-    # The block the .sh writes, built from its three constants as bash builds SSH_CONFIG_BLOCK.
-    b = re.search(r'^SSH_CONFIG_BEGIN="([^"]+)"$', sh, re.M)
-    e = re.search(r'^SSH_CONFIG_END="([^"]+)"$', sh, re.M)
-    body = re.search(r'^SSH_CONFIG_STRICT="(.*?)"$', sh, re.M | re.S)
-    if not (b and e and body):
+def ssh_lines_sh(sh):
+    """The two marker lines of the block, and the strict lines of our file, from the constants of the .sh."""
+    found = [re.search(rf'^{n}="(.*?)"$', sh, re.M | re.S) for n in ("SSH_CONFIG_BEGIN", "SSH_CONFIG_END", "SSH_OURS_MARK", "SSH_CONFIG_STRICT")]
+    if not all(found):
         return None
-    return b.group(1) + "\n" + body.group(1) + "\nHost *\n" + e.group(1) + "\n"
+    b, e, mark, strict = (m.group(1) + "\n" for m in found)
+    return b, e, mark + strict
 
 
-def ssh_config_block_ps1(ps1):
-    m = re.search(r"^\$TelimaticSshConfigBlock = @\(\n(.*?)\n\)$", ps1, re.M | re.S)
-    if not m:
+def ssh_lines_ps1(ps1):
+    marks = [re.search(rf"^\${n} = '(.*)'$", ps1, re.M) for n in ("TelimaticSshConfigBegin", "TelimaticSshConfigEnd")]
+    m = re.search(r"^\$TelimaticSshStrictLines = @\(\n(.*?)\n\)$", ps1, re.M | re.S)
+    if not (m and all(marks)):
         return None
-    return "".join(re.fullmatch(r"\s*'(.*)'", l).group(1) + "\n" for l in m.group(1).splitlines())
+    return *(k.group(1) + "\n" for k in marks), "".join(re.fullmatch(r"\s*'(.*)'", l).group(1) + "\n" for l in m.group(1).splitlines())
 
 
 def case_pwsh(root):
@@ -1651,6 +1737,7 @@ CASES = [case_show_writes_nothing, case_show_names_the_pinned_archive, case_step
          case_cut_download_runs_nothing, case_host_ca_written_once, case_host_ca_new_ssh_dir,
          case_uninstall_host_ca, case_verify_all_in_place, case_verify_names_what_is_missing,
          case_verify_ca_not_answering, case_verify_settings_without_step, case_verify_host, case_host_needs_verify_and_a_host_name,
+         case_other_hosts_do_not_change, case_ssh_own_file_of_that_name,
          case_ssh_config_block_on_top, case_ssh_config_new_file, case_ssh_config_block_moved_to_top,
          case_ssh_config_broken_block_refused, case_uninstall_ssh_config, case_verify_strict_host_keys,
          case_stale_copy_stops, case_readonly_config_goes_on, case_verify_alias,

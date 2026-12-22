@@ -21,10 +21,11 @@
 #      ca-on-runner-host), so every later step command would refuse the connection.
 #   4. SSH HOST TRUST. One `@cert-authority` line in ~/.ssh/known_hosts: ssh then checks every
 #      *.telimatic.internal host by its host certificate, so a first login to a host our CA signed
-#      asks no "authenticity of host" question. And a short block at the top of ~/.ssh/config
+#      asks no "authenticity of host" question. And a file of our own, ~/.ssh/telimatic_config,
 #      sets StrictHostKeyChecking yes for *.telimatic.internal, so ssh REFUSES a host whose key
-#      our CA did not sign ("Host key verification failed") instead of asking. ssh matches that
-#      block against the name you TYPE: an alias of your own (Host b1 / HostName
+#      our CA did not sign ("Host key verification failed") instead of asking. One Include line at
+#      the top of ~/.ssh/config reads it; your settings for other hosts do not change. ssh matches
+#      it against the name you TYPE: an alias of your own (Host b1 / HostName
 #      b1.<...>.telimatic.internal) is not covered. If ssh still asks the "authenticity of host"
 #      question for one of our hosts, answer no and report it, and put StrictHostKeyChecking yes
 #      in your alias block. No sudo.
@@ -32,11 +33,11 @@
 #      account. It asks you NOTHING else. Your username on our servers is not always the part of
 #      your email before the @, but the login server knows it: when the script does not, it signs
 #      in once with no name, the server answers with your name, and the browser opens a second
-#      time. The script reads the name back from your certificate and adds it to the block of
+#      time. The script reads the name back from your certificate and adds it to the file of
 #      part 4, in lines that hold ONLY WHILE the certificate is in your key agent: without one, ssh
 #      uses your own settings and keys, as before. It puts a small command, `telimatic-login`,
 #      into ~/.local/bin: it gets the next certificate, because one lasts 16 hours. With
-#      --host <name> it ends with one real login to that host. The block also makes short names work
+#      --host <name> it ends with one real login to that host. The file also makes short names work
 #      (`ssh web1.oci`) and lets ssh in a terminal open the browser when the certificate has ended.
 #      An outside person (a username that starts with `ext-`) gives --user, and signs in through the `google-outside` provisioner; everybody else through `google`
 #      (ansible docs/runbooks/ssh-certificates.md, "Get step on your laptop (staff, Mac or Windows)").
@@ -140,8 +141,8 @@ PATH_MARK="# added by telimatic-setup: the step CLI"
 # no "authenticity of host ... can't be established" question on a first login to a
 # host our CA signed. A host that shows a key this CA did not sign for the name you
 # dialled is NOT refused by ssh's default (StrictHostKeyChecking ask): ssh falls back
-# to the plain key and asks the usual question. So part 4 also writes SSH_CONFIG_BLOCK
-# (below) at the top of ~/.ssh/config: StrictHostKeyChecking yes for these names
+# to the plain key and asks the usual question. So part 4 also writes SSH_CONFIG_LINES
+# (below) for ssh to read first: StrictHostKeyChecking yes for these names
 # only, and then ssh refuses such a host (decided 2026-12-14).
 #
 # This is the CA's PUBLIC key. It can check a host certificate; it cannot sign
@@ -157,12 +158,16 @@ HOST_CA_LINE="@cert-authority *.telimatic.internal ${HOST_CA_KEY}"
 # The comment line written above it, so a person reading known_hosts knows where it came from.
 HOST_CA_MARK="# added by telimatic-setup: the Telimatic SSH host CA (get.telimatic.com/setup)"
 
-# The ~/.ssh/config block. ssh uses the FIRST value it reads for each option, so the block
-# goes at the TOP of the file, where a "Host *" or a global "StrictHostKeyChecking no"
-# further down cannot win over it. Its last line, "Host *", gives the lines after the
-# block back to every host, so your own settings at the top of the file keep their meaning.
+# The ssh settings for our servers. They are in a file of our own, ~/.ssh/telimatic_config, and one
+# Include line at the TOP of ~/.ssh/config reads it: ssh uses the FIRST value it reads for each
+# option, so a "Host *" or a global "StrictHostKeyChecking no" further down cannot win over ours.
+# A file, and not these lines in ~/.ssh/config itself: a "Host" line holds for every line after it,
+# up to the next "Host" or "Match". Your own first lines, when they have no "Host" above them, would
+# then hold for our servers only. An older run wrote the lines there, with a closing "Host *" against
+# that. ssh keeps the "Host" and "Match" of an included file inside that file, so your other hosts
+# do not change and no "Host *" is needed. This run replaces the older block.
 #
-# The other lines go in only after a sign-in that worked:
+# Our file has the strict host-key lines. The other lines go in only after a sign-in that worked:
 #   * "Host *.*.oci *.*.aws": the short name of a server works (`ssh web1.east.oci` for
 #     web1.east.oci.telimatic.internal). A name that your own config or known_hosts already has is left out
 #     ("!name"): .aws is also a public top-level domain, and another company can have names under both.
@@ -191,8 +196,9 @@ SSH_CONFIG_SHORT="Host *.*.oci *.*.aws"
 SSH_CONFIG_MATCH="Match host *.telimatic.internal user"
 # shellcheck disable=SC2088  # the shell that ssh starts for `exec` expands the ~
 SSH_CONFIG_AUTO='exec "~/.local/bin/telimatic-login --auto"'
-ssh_config_block() { # [USERNAME USERNAMES-FOR-MATCH SHORT-NAMES-LEFT-OUT]
-    SSH_CONFIG_BLOCK="${SSH_CONFIG_BEGIN}
+SSH_OURS_MARK="# written by telimatic-setup (get.telimatic.com/setup): ssh settings for our servers only"
+ssh_config_lines() { # [USERNAME USERNAMES-FOR-MATCH SHORT-NAMES-LEFT-OUT]
+    SSH_CONFIG_LINES="${SSH_OURS_MARK}
 ${SSH_CONFIG_STRICT}${1:+
 ${SSH_CONFIG_SHORT}${3:-}
     HostName %h.telimatic.internal
@@ -202,11 +208,9 @@ ${SSH_CONFIG_SHORT}${3:-}
 ${SSH_CONFIG_MATCH} ${2:-$1} ${SSH_CONFIG_AUTO}
     User $1
     IdentityAgent SSH_AUTH_SOCK
-    IdentitiesOnly no}
-Host *
-${SSH_CONFIG_END}"
+    IdentitiesOnly no}"
 }
-ssh_config_block
+ssh_config_lines
 
 # The certificate's name in the key agent (`ssh-add -l`), and the small command for the next one.
 CERT_COMMENT="telimatic-ssh"
@@ -801,33 +805,53 @@ host_ca_uninstall() {
 }
 
 
-# The ~/.ssh/config block (SSH_CONFIG_BLOCK, above). "Done" means the file STARTS with the
-# block: a block further down would lose to a value read before it.
+# Our file (SSH_CONFIG_LINES, above) and the block in ~/.ssh/config that reads it. "Done" means that
+# our file has the lines, and that ~/.ssh/config STARTS with the block: further down it would lose
+# to a value read before it. (The path is written out: `~` in an Include is the home directory of the
+# password database, and this script writes to $HOME.)
 ssh_config_file() {
     SSH_CONFIG="${HOME}/.ssh/config"
+    SSH_OURS="${HOME}/.ssh/telimatic_config"
+    SSH_CONFIG_BLOCK="${SSH_CONFIG_BEGIN}
+Include \"${SSH_OURS}\"
+${SSH_CONFIG_END}"
+}
+
+ssh_config_on_top() {
+    [ -f "${SSH_CONFIG}" ] && [ "$(head -n 3 "${SSH_CONFIG}")" = "${SSH_CONFIG_BLOCK}" ]
+}
+
+ssh_ours_is_ours() {
+    [ -f "${SSH_OURS}" ] && [ "$(head -n 1 "${SSH_OURS}")" = "${SSH_OURS_MARK}" ]
 }
 
 ssh_config_done() {
-    [ -f "${SSH_CONFIG}" ] || return 1
-    # The username that an earlier run wrote stays, unless this run knows a newer one. A block with no
-    # such Match line (an older form) becomes the strict one: the next sign-in adds the rest.
+    # The username that an earlier run wrote stays, unless this run knows a newer one. Lines with no
+    # such Match line (an older form) become the strict ones: the next sign-in adds the rest.
     if [ -z "${SSH_CONFIG_USER_KNOWN:-}" ]; then
         if ssh_config_our_lines | grep -F -- "${SSH_CONFIG_MATCH} " >/dev/null; then
-            ssh_config_block "$(ssh_config_user_line)" "$(ssh_config_our_lines | sed -n 's/^Match host [^ ]* user \([^ ]*\) exec .*/\1/p')" \
+            ssh_config_lines "$(ssh_config_user_line)" "$(ssh_config_our_lines | sed -n 's/^Match host [^ ]* user \([^ ]*\) exec .*/\1/p')" \
                 "$(ssh_config_our_lines | awk -v h="${SSH_CONFIG_SHORT}" 'index($0, h) == 1 { print substr($0, length(h) + 1); exit }')"
         else
-            ssh_config_block
+            ssh_config_lines
         fi
     fi
-    [ "$(head -n "$(printf '%s\n' "${SSH_CONFIG_BLOCK}" | wc -l)" "${SSH_CONFIG}")" = "${SSH_CONFIG_BLOCK}" ]
+    ssh_config_on_top && ssh_ours_is_ours && [ "$(cat "${SSH_OURS}")" = "${SSH_CONFIG_LINES}" ]
 }
 
-# The lines of our block of the file, and the username in it, or empty.
+# Our lines as they are now: in our file, or in the block itself when an older run wrote them there.
+# And the username in them, or empty.
 ssh_config_our_lines() {
-    [ -f "${SSH_CONFIG}" ] || return 0
-    awk -v b="${SSH_CONFIG_BEGIN}" -v e="${SSH_CONFIG_END}" '
-        $0 == b { on = 1 } $0 == e { on = 0 }
-        on' "${SSH_CONFIG}"
+    local old=""
+    if [ -f "${SSH_CONFIG}" ]; then
+        old="$(awk -v b="${SSH_CONFIG_BEGIN}" -v e="${SSH_CONFIG_END}" '
+            $0 == b { on = 1 } $0 == e { on = 0 }
+            on' "${SSH_CONFIG}")"
+    fi
+    case "${old}" in
+        *"${SSH_CONFIG_STRICT}"*) printf '%s\n' "${old}" ;;
+        *) if ssh_ours_is_ours; then cat "${SSH_OURS}"; fi ;;
+    esac
 }
 
 ssh_config_user_line() {
@@ -875,7 +899,7 @@ ssh_config_own() {
         done
 }
 
-# After the sign-in: the lines for the short names, the username and the agent go into our block.
+# After the sign-in: the lines for the short names, the username and the agent go into our file.
 ssh_config_signed_in() {
     ssh_config_file
     known_hosts_file
@@ -884,7 +908,7 @@ ssh_config_signed_in() {
     local me=""
     me="$(ssh -G -F /dev/null host.telimatic.internal </dev/null 2>/dev/null | sed -n 's/^user //p' | sed 's/[^A-Za-z0-9._-]/?/g')" || true
     case "${me}" in ""|"${LOGIN_USER}") me="${LOGIN_USER}" ;; *) me="${me},${LOGIN_USER}" ;; esac
-    ssh_config_block "${LOGIN_USER}" "${me}" "$(sed -n 's/^short / !/p' <<<"${OWN_SETTINGS}" | tr -d '\n')"
+    ssh_config_lines "${LOGIN_USER}" "${me}" "$(sed -n 's/^short / !/p' <<<"${OWN_SETTINGS}" | tr -d '\n')"
     SSH_CONFIG_USER_KNOWN=1
     if [ -e "${SSH_CONFIG}" ] && [ ! -w "${SSH_CONFIG}" ]; then
         ssh_config_install      # it prints the block to add by hand
@@ -971,31 +995,49 @@ ssh_config_write() {
     fi
 }
 
+# Writes our file in one step, mode 0600: ssh never reads half of it.
+ssh_ours_write() {
+    local new=""
+    if [ -e "${SSH_OURS}" ] && ! ssh_ours_is_ours; then
+        die "${SSH_OURS} is not a file of this script, so it was not changed. Give it another name, then run the script again."
+    fi
+    new="$(mktemp "${SSH_OURS}.XXXXXX")" || die "could not make a file in ${HOME}/.ssh."
+    printf '%s\n' "${SSH_CONFIG_LINES}" > "${new}"
+    mv -f "${new}" "${SSH_OURS}"
+}
+
 ssh_config_install() {
     ssh_config_file
     stale_copy_check "${SSH_CONFIG}"
     if ssh_config_done; then
-        say "SSH config: the strict host-key block is already at the top of ${SSH_CONFIG}, nothing to do."
+        say "SSH config: ${SSH_CONFIG} already reads our settings (${SSH_OURS}) at the top, nothing to do."
         return 0
     fi
-    local new=""
-    if [ -e "${SSH_CONFIG}" ] && [ ! -w "${SSH_CONFIG}" ]; then
-        # A file this user may not write (a read-only link, as Nix home-manager makes): say what
-        # to add, and go on to the sign-in.
-        say "SSH config: ${SSH_CONFIG} is not writable, so it was NOT changed. Add these lines at its top yourself:"
-        printf '%s\n' "${SSH_CONFIG_BLOCK}" | sed 's/^/    /'
-        return 0
-    fi
+    local new="" by_hand=""
     if [ ! -d "${HOME}/.ssh" ]; then
         mkdir -m 0700 "${HOME}/.ssh"
     fi
     SSH_CONFIG_USER_OLD="$(ssh_config_user_line)"     # for the sign-in, when this run takes an older block out
     new="$(mktemp "${TMPDIR_SELF:?}/ssh_config.XXXXXX")" || die "mktemp made no file in ${TMPDIR_SELF}."
     [ -f "${new}" ] || die "mktemp made no file in ${TMPDIR_SELF}."
-    ssh_config_rewrite "${new}" top
-    ssh_config_write "${new}"
-    ssh_config_done || die "the strict host-key block is not at the top of ${SSH_CONFIG} after it was written."
-    say "SSH config: added the strict host-key block at the top of ${SSH_CONFIG} (*.telimatic.internal only)."
+    if [ -e "${SSH_CONFIG}" ] && [ ! -w "${SSH_CONFIG}" ]; then
+        by_hand=1
+    else
+        ssh_config_rewrite "${new}" top      # before our file: it stops on a broken block
+    fi
+    ssh_ours_write
+    if ! ssh_config_on_top; then
+        if [ -n "${by_hand}" ]; then
+            # A file this user may not write (a read-only link, as Nix home-manager makes): say what
+            # to add, and go on to the sign-in.
+            say "SSH config: ${SSH_CONFIG} is not writable, so it was NOT changed. Add these lines at its top yourself:"
+            printf '%s\n' "${SSH_CONFIG_BLOCK}" | sed 's/^/    /'
+            return 0
+        fi
+        ssh_config_write "${new}"
+    fi
+    ssh_config_done || die "${SSH_CONFIG} does not read ${SSH_OURS} at the top after it was written."
+    say "SSH config: ${SSH_CONFIG} now reads ${SSH_OURS} at the top (strict host keys for *.telimatic.internal only)."
 }
 
 ssh_config_uninstall() {
@@ -1003,6 +1045,7 @@ ssh_config_uninstall() {
     stale_copy_check "${SSH_CONFIG}"
     if [ "$(ssh_config_markers)" = "0 0" ]; then
         say "SSH config: no telimatic-setup block in ${SSH_CONFIG}, nothing to remove."
+        ssh_ours_remove
         return 0
     fi
     local new=""
@@ -1011,7 +1054,15 @@ ssh_config_uninstall() {
     ssh_config_rewrite "${new}" none
     ssh_config_write "${new}"
     [ "$(ssh_config_markers)" = "0 0" ] || die "the telimatic-setup block is still in ${SSH_CONFIG} after it was removed."
-    say "SSH config: removed the strict host-key block from ${SSH_CONFIG}."
+    say "SSH config: removed the telimatic-setup block from ${SSH_CONFIG}."
+    ssh_ours_remove
+}
+
+ssh_ours_remove() {
+    if ssh_ours_is_ours; then
+        rm -f "${SSH_OURS}"
+        say "SSH config: removed ${SSH_OURS}."
+    fi
 }
 
 # What ssh itself will do for a *.telimatic.internal name: `ssh -G` prints the settings it
@@ -1128,10 +1179,10 @@ verify() {
         ssh_config_file
         say "                     NOT strict: ssh -G says StrictHostKeyChecking ${strict} for *.telimatic.internal."
         if ssh_config_done; then
-            say "                     The block is at the top of ${SSH_CONFIG}, so ssh reads another file: it takes"
+            say "                     Our settings are at the top of ${SSH_CONFIG}, so ssh reads another file: it takes"
             say "                     ~/.ssh/config from the home directory in the password database, not from \$HOME."
         else
-            say "                     Run the script with --step: it puts the block at the top of ${SSH_CONFIG}."
+            say "                     Run the script with --step: it puts our settings at the top of ${SSH_CONFIG}."
         fi
         bad=1
     fi
@@ -1139,7 +1190,7 @@ verify() {
     while IFS= read -r alias; do
         [ -n "${alias}" ] || continue
         say "                     NOT strict for your alias ${alias}: it goes to a *.telimatic.internal host, and ssh"
-        say "                     matches our block only against the name you type. Add StrictHostKeyChecking yes"
+        say "                     matches our settings only against the name you type. Add StrictHostKeyChecking yes"
         say "                     to your \"Host ${alias}\" block, or ssh to the full name."
         bad=1
     done <<<"$(ssh_alias_gaps)"
@@ -1561,7 +1612,7 @@ login_done() {
         say "                Every name <x>.<y>.oci or <x>.<y>.aws now goes to our servers. To keep one of your own,"
         say "                add a Host line for it to ~/.ssh/config and run this again."
     elif [ -n "$(ssh_config_user_line)" ]; then
-        say "  NOTE        : ssh does not follow the new lines in ${SSH_CONFIG} (it runs them with your shell,"
+        say "  NOTE        : ssh does not follow the new lines in ${SSH_OURS} (it runs them with your shell,"
         say "                ${SHELL:-unknown}), so write your username before the @."
     fi
     say "  Also for    : scp, rsync, git over ssh, VS Code Remote-SSH, and a jump:"
@@ -1660,9 +1711,11 @@ plan() {
     fi
     ssh_config_file
     if ssh_config_done; then
-        say "                     The strict host-key block is already at the top of ${SSH_CONFIG}, no change."
+        say "                     ${SSH_CONFIG} already reads our settings (${SSH_OURS}) at the top, no change."
     else
-        say "                     Put this block at the top of ${SSH_CONFIG} (the rest of the file stays as it is):"
+        say "                     Write ${SSH_OURS}, for our servers only:"
+        printf '%s\n' "${SSH_CONFIG_LINES}" | sed 's/^/                       | /'
+        say "                     Put these lines at the top of ${SSH_CONFIG} (the rest of the file stays as it is):"
         printf '%s\n' "${SSH_CONFIG_BLOCK}" | sed 's/^/                       | /'
     fi
     say "                     ssh matches it against the name you type: for an alias of your own that goes"
@@ -1673,7 +1726,7 @@ plan() {
     else
         say "  5. sign-in       : a browser opens: choose your @telimatic.com Google account. No question is asked here."
         say "                     Then, only when it worked: lines for your username and this terminal's key agent"
-        say "                     into the block above, which hold only while the certificate is there (16 hours),"
+        say "                     into our file above, which hold only while the certificate is there (16 hours),"
         say "                     and the command telimatic-login into ${STEP_BIN_DIR}. Then \"ssh <name>.<region>.oci\" and"
         say "                     \"ssh <name>.<region>.aws\" work with no .telimatic.internal, and ssh in a terminal opens the"
         say "                     browser by itself when the certificate has ended."
