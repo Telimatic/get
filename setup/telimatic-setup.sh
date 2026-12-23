@@ -31,9 +31,8 @@
 #      in your alias block. No sudo.
 #   5. SIGN-IN. It runs `step ssh login`. A browser opens: you choose your telimatic.com Google
 #      account. It asks you NOTHING else. Your username on our servers is not always the part of
-#      your email before the @, but the login server knows it: when the script does not, it signs
-#      in once with no name, the server answers with your name, and the browser opens a second
-#      time. The script reads the name back from your certificate and adds it to the file of
+#      your email before the @, but the login server knows it and puts it into your certificate.
+#      The script reads the name there and adds it to the file of
 #      part 4, in lines that hold ONLY WHILE the certificate is in your key agent: without one, ssh
 #      uses your own settings and keys, as before. It puts a small command, `telimatic-login`,
 #      into ~/.local/bin: it gets the next certificate, because one lasts 16 hours. With
@@ -1217,9 +1216,10 @@ verify() {
 # ==========================================================================
 # Part 5: sign in. The principal rule is the CA's (services/ssh-ca/templates in the
 # ansible repository): one certificate carries exactly one name, the person's username
-# from the `users` list, never derived from the email. A request with another name, or
-# with none, is refused, and the refusal NAMES the right one ("... signs only the one
-# principal <name> for this account"). That answer is how this script learns it.
+# from the `users` list, never derived from the email. A request with no name gets that
+# name, and this script reads it from the certificate. A request with another name is
+# refused, and the refusal NAMES the right one ("... signs only the one principal <name>
+# for this account").
 # ==========================================================================
 login_provisioner() {
     case "${LOGIN_USER}" in
@@ -1553,7 +1553,8 @@ login() {
         LOGIN_FAILED=1
         return 0
     fi
-    # A name from an earlier run saves the first of two sign-ins.
+    # A name from an earlier run. (Without one, a login server of before 2026-12-23 refuses the first sign-in
+    # and names it, and a second one follows. The server of today signs for the right name at once.)
     ssh_config_file
     if [ -z "${LOGIN_USER}" ]; then LOGIN_USER="$(ssh_config_user_line)"; fi
     if [ -z "${LOGIN_USER}" ]; then LOGIN_USER="${SSH_CONFIG_USER_OLD:-}"; fi
