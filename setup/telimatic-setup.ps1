@@ -1050,6 +1050,11 @@ function Test-Person {
 [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint Size; public uint Time; }
 [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput i);
 [DllImport("kernel32.dll")] public static extern uint GetConsoleProcessList(uint[] ids, uint count);
+delegate bool OnKey(uint key);
+[DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(OnKey handler, bool add);
+[DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process, uint code);
+static OnKey onKey = delegate(uint key) { return key <= 1 && TerminateProcess((IntPtr)(-1), 1); };
+public static void EndOnCtrlC() { SetConsoleCtrlHandler(onKey, true); }
 public static double SecondsSinceInput() {
     LastInput i = new LastInput(); i.Size = 8;
     return GetLastInputInfo(ref i) ? unchecked((uint)Environment.TickCount - i.Time) / 1000.0 : double.MaxValue;
@@ -1126,6 +1131,9 @@ function Invoke-SignIn {
 # One sign-in at a time: the others wait for it. Windows itself frees the lock when its holder ends.
 function Invoke-Auto {
     if (-not (Test-Person)) { return $false }
+    # Ctrl-C ends this program at once. PowerShell's own way to stop hangs at times while step runs (measured:
+    # 1 of 400), and then ssh does not end either, also not at a second Ctrl-C.
+    [TelimaticLogin.Native]::EndOnCtrlC()
     $lock = New-Object Threading.Mutex($false, 'Local\telimatic-login')
     $mine = $false
     for ($n = 0; $n -lt 300 -and -not $mine; $n++) {     # 150 seconds: step gives up after 120

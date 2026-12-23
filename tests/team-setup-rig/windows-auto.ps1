@@ -8,16 +8,17 @@ Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'termi
 # A step.exe: as with the real one, no cmd stands between it and a Ctrl-C.
 $exe = Join-Path $fb 'step.exe'
 Add-Type -OutputType ConsoleApplication -OutputAssembly $exe -TypeDefinition (@'
-using System; using System.Diagnostics;
+using System; using System.Diagnostics; using System.IO;
 class Step { static int Main(string[] a) {
   string all = string.Join(" ", a);
   bool real = a.Length > 1 && a[1] == "needs-renewal";
   ProcessStartInfo i = new ProcessStartInfo(real ? Environment.GetEnvironmentVariable("RIG_REAL_STEP") : "powershell",
-    real ? all : "-NoProfile -ExecutionPolicy Bypass -File \"FAKE\" " + all);
+    real ? all : "-NoProfile -ExecutionPolicy Bypass -File \"@SCRIPT@\" " + all);
   i.UseShellExecute = false;
+  if (a.Length > 1 && a[1] == "login") File.WriteAllText(Path.Combine(Environment.GetEnvironmentVariable("FAKE_LOG_DIR"), "step-pid"), Process.GetCurrentProcess().Id.ToString());
   using (Process p = Process.Start(i)) { p.WaitForExit(); return p.ExitCode; }
 } }
-'@.Replace('FAKE', (Join-Path $fb 'fake-step.ps1').Replace('\', '\\')))
+'@.Replace('@SCRIPT@', (Join-Path $fb 'fake-step.ps1').Replace('\', '\\')))
 
 # Waits until the condition holds. The limit is a hang, not a measure.
 function Wait-Rig([scriptblock]$Until, [int]$Most = 120) {
@@ -221,12 +222,17 @@ foreach ($closed in $false, $true) {
     else { Check ($one -and $waits -and $n -eq 1 -and $r.Text -match '\\jsmith' -and (Get-RigText $t1) -match '\\jsmith') "two ssh at once: one browser, and both log in (sign-ins $n)`n$(Get-RigText $t1)`n$($r.Text)" }
 }
 
-# --- Ctrl-C while the browser is open: ssh ends, with no question
+# --- Ctrl-C while the browser is open: ssh and step end (before the terminal is closed, which would end step too)
 Start-AutoCase 'auto-ctrl-c'
 $env:FAKE_BROWSER_WAITS = $browser; [void]$answer.Reset()
-$r = Invoke-RigTerminal "ssh -n -F `"$config`" web1.rig.oci whoami" { param($t) [void](Wait-Rig { @(Get-RigLogins).Count -eq 1 }); $t.Type([string][char]3) }
-$left = Get-Process -Id ([int][IO.File]::ReadAllText("$($script:caseDir)\step-pid")) -ErrorAction SilentlyContinue
-Check ($r.Ended -and -not $left -and $r.Text -notmatch 'Terminate batch|Permission denied|\\jsmith') "Ctrl-C at the browser ends ssh and the sign-in: no question, and no login after it (exit $($r.Exit))`n$($r.Text)"
+$r = Invoke-RigTerminal "ssh -n -F `"$config`" web1.rig.oci whoami" {
+    param($t)
+    [void](Wait-Rig { @(Get-RigLogins).Count -eq 1 })
+    $step = [int][IO.File]::ReadAllText("$($script:caseDir)\step-pid")
+    $t.Type([string][char]3)
+    $script:stepEnded = Wait-Rig { -not (Get-Process -Id $step -ErrorAction SilentlyContinue) }
+}
+Check ($r.Ended -and $stepEnded -and $r.Text -notmatch 'Terminate batch|Permission denied|did not work|\\jsmith') "Ctrl-C at the browser ends ssh and the sign-in: no question, and no login after it (exit $($r.Exit))`n$($r.Text)"
 
 # --- a folder on another computer as the current one, and the ssh of Git (it runs the exec line in a Unix shell)
 Start-AutoCase 'auto-folder'

@@ -278,7 +278,6 @@ if ($args[0] -eq 'ca') { exit [int]$env:FAKE_CA_HEALTH_RC }
 if ($args[0] -eq 'path') { Join-Path $env:FAKE_LOG_DIR 'step-home'; exit 0 }
 if ($args[0] -eq 'version') { 'Smallstep CLI/0.31.0 (fake/rig)'; exit 0 }
 if ($all -match '--help') { '--comment=value'; exit 0 }
-[IO.File]::WriteAllText((Join-Path $env:FAKE_LOG_DIR 'step-pid'), "$PID")     # before the line that the rig waits for
 [IO.File]::AppendAllText((Join-Path $env:FAKE_LOG_DIR 'logins'), "$all`n")
 # As the real step: a check mark in green (UTF-8), and an empty line.
 $mark = [Text.Encoding]::UTF8.GetBytes("$([char]27)[32m$([char]0x2714)$([char]27)[0m Provisioner: google (OIDC)`n")
