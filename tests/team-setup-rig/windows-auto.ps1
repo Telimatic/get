@@ -19,11 +19,11 @@ class Step { static int Main(string[] a) {
 } }
 '@.Replace('FAKE', (Join-Path $fb 'fake-step.ps1').Replace('\', '\\')))
 
-# Waits until the condition holds. 120 seconds is a hang, not a measure.
-function Wait-Rig([scriptblock]$Until) {
+# Waits until the condition holds. The limit is a hang, not a measure.
+function Wait-Rig([scriptblock]$Until, [int]$Most = 120) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while (-not (& $Until)) {
-        if ($clock.Elapsed.TotalSeconds -gt 120) { return $false }
+        if ($clock.Elapsed.TotalSeconds -gt $Most) { return $false }
         [Threading.Thread]::Sleep(50)
     }
     return $true
@@ -34,7 +34,8 @@ function Get-RigText($Terminal) { return ($Terminal.Text -replace '\x1b\[[0-9;?]
 
 # Runs a command in a terminal of its own, to its end. The rig's "ssh ... whoami" has -n: on a loaded PC Windows' ssh
 # hangs at times after a remote command when its input is a console, also with none of our lines (measured
-# 2026-12-23: 18 of 24 without -n, 0 of 24 with it; Enter ends it). The case "typed" is the one with a console as input. $Meanwhile gets the terminal while the command runs.
+# 2026-12-23: 18 of 24 without -n, 0 of 24 with it; Enter ends it). The case "typed" is the one with a console as input.
+# $Meanwhile gets the terminal while the command runs.
 function Invoke-RigTerminal([string]$Command, [scriptblock]$Meanwhile = $null, [switch]$NobodyThere) {
     if (-not $NobodyThere) { [RigInput]::Key() }
     $t = New-Object RigTerminal($Command, $script:caseDir)
@@ -86,9 +87,10 @@ $ended = '20200101080000:20200102000000'
 $browser = "Local\rig-browser-$PID"
 $answer = New-Object Threading.EventWaitHandle($false, 'ManualReset', $browser)
 
-# --- nobody at the PC: no key and no mouse move for a minute. First, before the rig presses its key.
+# --- nobody at the PC: no key and no mouse move for a minute. First, before the rig presses its key. An input from
+# somewhere else on this machine starts that minute again, so the limit is ten of them.
 Start-AutoCase 'auto-nobody'
-$quiet = Wait-Rig { [RigInput]::SecondsSince() -gt 61 }
+$quiet = Wait-Rig { [RigInput]::SecondsSince() -gt 61 } 600
 $r = Invoke-RigTerminal "ssh -n -F `"$config`" web1.rig.oci whoami" -NobodyThere
 Check ($quiet -and $r.Exit -ne 0 -and @(Get-RigLogins).Count -eq 0 -and $r.Text -match 'nobody used this PC') "nobody at the PC for a minute: no browser, and ssh says so`n$($r.Text)"
 
@@ -114,6 +116,11 @@ $env:FAKE_BROWSER_WAITS = ''
 $n = @(Get-RigLogins).Count
 $r = Invoke-RigTerminal "ssh -n -F `"$config`" web1.rig.oci whoami"
 Check ($r.Exit -eq 0 -and @(Get-RigLogins).Count -eq $n -and $r.Text -notmatch 'telimatic-login:') "with a valid certificate: no browser and not a word`n$($r.Text)"
+
+# --- -G and BatchMode in the command for the server are not options of ssh
+Start-AutoCase 'auto-command'
+$r = Invoke-RigTerminal "ssh -n -F `"$config`" web1.rig.oci echo ran -G -o BatchMode=yes"
+Check ($r.Exit -eq 0 -and @(Get-RigLogins).Count -eq 1 -and $r.Text -match 'ran -G -o BatchMode=yes') "a command for the server that says -G: the browser opens, and the command runs`n$($r.Text)"
 
 # --- scp: its data goes through the standard input and output of ssh, which the sign-in must not touch
 Start-AutoCase 'auto-scp'
@@ -242,12 +249,35 @@ function Find-TelimaticStep { return $exe }
 Start-LoginCase 'setup-first'
 $out = (Invoke-TelimaticSetup -Step -Yes 6>&1 | ForEach-Object { "$_" }) -join "`n"
 Check (@(Get-RigLogins).Count -eq 1 -and @(Get-RigLogins)[0] -ceq $first -and $out -match 'opens the browser for the next certificate by itself') "a first set-up: one browser`n$out"
-Start-LoginCase 'setup-old'
-$config = Get-TelimaticSshConfigPath
-[IO.File]::WriteAllText($config, (Get-RigBlock $config) + "Host a`n    User al`n")
-[IO.File]::WriteAllText((Get-TelimaticSshOursPath $config), $oldOurs)
-New-Item -ItemType Directory -Force -Path (Get-TelimaticStepHome) | Out-Null
-[IO.File]::WriteAllText((Get-TelimaticLoginCmdPath), "@echo off`r`n$TelimaticLoginCmdMark`r`nexit /b 1`r`n")
+function Start-OldCase([string]$Name) {
+    Start-LoginCase $Name
+    $script:config = Get-TelimaticSshConfigPath
+    [IO.File]::WriteAllText($script:config, (Get-RigBlock $script:config) + "Host a`n    User al`n")
+    [IO.File]::WriteAllText((Get-TelimaticSshOursPath $script:config), $oldOurs)
+    New-Item -ItemType Directory -Force -Path (Get-TelimaticStepHome) | Out-Null
+    # (That one had no line for the file "pause"; the rest is the same.)
+    [IO.File]::WriteAllText((Get-TelimaticLoginCmdPath), (Get-TelimaticLoginCmdText $exe 'jsmith'))
+}
+# What an old set-up is: its files, and what ssh does with them for a full name and a short one.
+function Get-OldState {
+    return ((@($config, (Get-TelimaticSshOursPath $config), (Get-TelimaticLoginCmdPath)) | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash }) -join ' ') + "`n" +
+        (('host1.telimatic.internal', 'web1.rig.oci' | ForEach-Object { "$(Get-TelimaticSshSetting $config $_ 'user') $(Get-TelimaticSshSetting $config $_ 'hostname')" }) -join "`n")
+}
+foreach ($c in @{ Name = 'a refused sign-in'; Env = 'FAKE_LOGIN_SAYS'; Value = 'something else' }, @{ Name = 'WARP off'; Env = 'FAKE_CA_HEALTH_RC'; Value = '1' }, @{ Name = '-NoLogin' }) {
+    Start-OldCase "setup-old $($c.Name -replace '\W', '-')"
+    [void](Invoke-RigCmd $exe @('ssh', 'login', '--principal', 'jsmith'))     # its certificate still holds
+    $before = Get-OldState
+    if ($c.Env) { [Environment]::SetEnvironmentVariable($c.Env, $c.Value) }
+    $said = New-Object Collections.Generic.List[string]
+    try { Invoke-TelimaticSetup -Step -Yes -NoLogin:(-not $c.Env) 6>&1 | ForEach-Object { $said.Add("$_") } } catch { $said.Add($_.Exception.Message) }
+    $after = Get-OldState
+    $env:FAKE_LOGIN_SAYS = ''; $env:FAKE_CA_HEALTH_RC = '0'
+    $n = @(Get-RigLogins).Count
+    $out = (Invoke-TelimaticSetup -Step -Yes 6>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($before -match '(?m)^jsmith host1' -and $before -match '(?m)^jsmith web1\.rig\.oci\.telimatic' -and $after -ceq $before) "an old set-up, $($c.Name): the username, the short names and the files are as they were`n$before`n$after`n$($said -join "`n")"
+    Check (@(Get-RigLogins).Count -eq $n + 1 -and [IO.File]::ReadAllText((Get-TelimaticSshOursPath $config)) -ceq $withUser) "then the same run again works, and writes today's lines`n$out"
+}
+Start-OldCase 'setup-old'
 $out = (Invoke-TelimaticSetup -Step -Yes 6>&1 | ForEach-Object { "$_" }) -join "`n"
 Check (@(Get-RigLogins).Count -eq 1 -and @(Get-RigLogins)[0] -ceq "$first --principal jsmith" -and [IO.File]::ReadAllText((Get-TelimaticSshOursPath $config)) -ceq $withUser -and (Get-TelimaticSshSetting $config 'host1.telimatic.internal' 'user') -ceq 'jsmith') "an old set-up: one browser, with the name it had, and today's lines`n$out"
 Clear-RigAgent

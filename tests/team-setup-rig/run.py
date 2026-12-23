@@ -704,6 +704,10 @@ def case_ssh_opens_no_browser_without_a_person(root):
         went, visits, screen = ssh_on_terminal(c, *args, **env)
         want = "" if "G" in name[:3] and name.startswith("-") else ("admin@" if "typed" in name else "ubuntu@") + FULL
         checks.append((visits == 0 and (went == want or not want), f"{name}: no browser, the person's own user: {(went, visits, screen)}"))
+    for option in [("-o", "BatchMode yes"), ("-4", "-l", "jsmith", "-o", "BatchMode=yes")]:
+        for args in [(*option, FULL), (FULL, *option), (FULL, *option, "ls")]:
+            got = ssh_on_terminal(c, *args)
+            checks.append((got[1] == 0, f"{args}: no browser: {got}"))
     argv, env = real_ssh(c, FULL)
     n = c.visits()
     p = subprocess.run(argv, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
@@ -878,26 +882,49 @@ def case_blake_canonicalize_lines(root):
 
 
 def case_older_block(root):
-    """An older run wrote our lines into ~/.ssh/config itself, with a closing "Host *". A run now moves them
-    to our file and takes that "Host *" out; the person's lines stay. A username without today's Match line
-    leaves the strict lines alone, and it still goes into the next sign-in."""
+    """An older run wrote our strict lines into ~/.ssh/config itself, with a closing "Host *". A run now moves
+    them to our file and takes that "Host *" out; the person's lines stay."""
+    c = Case(root)
+    own = "ServerAliveInterval 30\nHost a\n    User al\n"
+    write_home(c, ".ssh/config", OLD_SSH_BLOCK + own)
+    before = [ssh_g_text(c, n) for n in OTHER_HOSTS]
+    r = c.run("--step", "--no-login")
+    return [
+        (r.returncode == 0 and ssh_files(c) == (ssh_block(c) + own, SSH_OURS), f"the strict lines, in our file\n{ssh_files(c)}\n" + out_of(r)),
+        ([ssh_g_text(c, n) for n in OTHER_HOSTS] == before, "ssh -G for other hosts prints what it printed with the older block"),
+    ]
+
+
+def case_older_lines_stay_until_a_sign_in_works(root):
+    """Lines of an older run that hold a username: a run whose sign-in does not work changes no byte of them, and
+    ssh does what it did. The same command then works, with the username that was there, and writes today's."""
     checks = []
-    for name, more in [("strict only", ""), ("plain", "    User jsmith\n    IdentityAgent SSH_AUTH_SOCK\n"),
-                       ("another Match", 'Match host *.telimatic.internal exec "ssh-add -l | grep -q telimatic-ssh"\n    User jsmith\n')]:
-        old = OLD_SSH_BLOCK.replace("Host *\n", more + "Host *\n")
-        c = Case(os.path.join(root, name.replace(" ", "-")))
-        own = "ServerAliveInterval 30\nHost a\n    User al\n"
-        write_home(c, ".ssh/config", old + own)
-        before = [ssh_g_text(c, n) for n in OTHER_HOSTS]
-        r = c.run("--step", "--no-login")
-        checks.append((r.returncode == 0 and ssh_files(c) == (ssh_block(c) + own, SSH_OURS),
-                       f"{name}, no sign-in: the strict lines, in our file\n{ssh_files(c)}\n" + out_of(r)))
-        checks.append(([ssh_g_text(c, n) for n in OTHER_HOSTS] == before, f"{name}: ssh -G for other hosts prints what it printed with the older block"))
-        write_home(c, ".ssh/config", old)
-        r = c.run("--step", FAKE_CA_USER="jsmith")
-        want = [FIRST_LOGIN + (" --principal jsmith" if more else "")]
-        checks.append((r.returncode == 0 and c.logins() == want and ssh_g(c, FULL, "user") == "jsmith",
-                       f"{name}, with a sign-in: one, with the username when it was there: {c.logins()}\n" + out_of(r)))
+    own = "ServerAliveInterval 30\nHost a\n    User al\n"
+    plain = "    User jsmith\n    IdentityAgent SSH_AUTH_SOCK\n"
+    match = 'Match host *.telimatic.internal exec "true"\n    User jsmith\n'
+    short = "Host *.*.oci *.*.aws\n    HostName %h.telimatic.internal\n    User jsmith\n"
+    for name, in_config, in_ours in [("a username in ~/.ssh/config", OLD_SSH_BLOCK.replace("Host *\n", plain + "Host *\n"), None),
+                                     ("an older Match line there", OLD_SSH_BLOCK.replace("Host *\n", match + "Host *\n"), None),
+                                     ("older lines in our file, with the short names", "", SSH_OURS + short + match)]:
+        for args, env in [(("--no-login",), {}), ((), {"FAKE_LOGIN_SAYS": "refused"}), ((), {"FAKE_CA_HEALTH_RC": "1"}),
+                          ((), {"FAKE_AGENT_REFUSES": "1"}), ((), {"SSH_AUTH_SOCK": ""})]:
+            c = Case(os.path.join(root, str(len(checks))))
+            write_home(c, ".ssh/config", (in_config or ssh_block(c)) + own)
+            if in_ours:
+                write_home(c, ".ssh/telimatic_config", in_ours)
+            files = [".ssh/config"] + ([".ssh/telimatic_config"] if in_ours else [])
+            before = [c.read(f) for f in files], [ssh_g_text(c, n) for n in [FULL, "web1.east.oci", *OTHER_HOSTS]]
+            r = c.run("--step", *args, FAKE_CA_USER="jsmith", **env)
+            after = [c.read(f) for f in files], [ssh_g_text(c, n) for n in [FULL, "web1.east.oci", *OTHER_HOSTS]]
+            checks.append((r.returncode == (0 if args else 1) and after == before,
+                           f"{name}, no sign-in ({args or env}): no byte of the ssh files changes, and ssh does what it did\n" + out_of(r)))
+            tried = len(c.logins())
+            r = c.run("--step", FAKE_CA_USER="jsmith")
+            fresh = Case(os.path.join(root, f"{len(checks)}-fresh"))
+            fresh.run("--step", FAKE_CA_USER="jsmith")
+            checks.append((r.returncode == 0 and c.logins()[tried:] == [FIRST_LOGIN + " --principal jsmith"]
+                           and ssh_files(c) == (ssh_block(c) + own, ssh_files(fresh)[1]),
+                           f"{name}: then the same command signs in once, and writes today's lines: {c.logins()}\n{ssh_files(c)}\n" + out_of(r)))
     return checks
 
 
@@ -1743,7 +1770,7 @@ CASES = [case_show_writes_nothing, case_show_names_the_pinned_archive, case_step
          case_failed_sign_in_changes_no_login, case_certificate_names_are_checked, case_agent_that_takes_no_certificate,
          case_address_is_shown_while_step_waits, case_ssh_signs_in_by_itself, case_ssh_opens_no_browser_without_a_person,
          case_refused_sign_in_pauses, case_two_ssh_share_one_sign_in, case_own_short_names_stay, case_own_full_name_lines, case_blake_canonicalize_lines,
-         case_older_block, case_shell_that_cannot_run_the_line, case_login_command_with_no_path, case_step_too_old, case_host_proves_a_login, case_many_keys_warned,
+         case_older_block, case_older_lines_stay_until_a_sign_in_works, case_shell_that_cannot_run_the_line, case_login_command_with_no_path, case_step_too_old, case_host_proves_a_login, case_many_keys_warned,
          case_login_command, case_login_command_not_ours, case_macos_trust_refused,
          case_macos_trust_ok, case_macos_present_untrusted, case_macos_uninstall_removes_trust,
          case_under_sudo_skips_step, case_uninstall_step_settings, case_own_step_at_other_version_is_replaced,

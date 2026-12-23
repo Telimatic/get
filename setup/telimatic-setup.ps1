@@ -732,18 +732,23 @@ function Test-TelimaticSshConfigOnTop([string]$Path) {
     return ((@(Get-TelimaticSshConfigLines $Path | Select-Object -First 3) -join "`n") -ceq ((Get-TelimaticSshConfigBlock $Path) -join "`n"))
 }
 
-# The lines that our file must have. With no $Username, the lines that an earlier run wrote stay, in either
-# form; lines of an older script become the strict ones, and the next sign-in adds the rest.
+# The lines that our file must have. With no $Username, lines of an earlier run that hold a username stay.
 function Get-TelimaticSshWantedLines([string]$Path, [string]$Username, [bool]$Plain, [string]$LeftOut) {
     if ($Username) { return @(Get-TelimaticSshLines $Username $Plain $LeftOut) }
-    $now = @(Get-TelimaticSshHeldLines $Path)
-    $name = Get-TelimaticSshConfigUser $Path
-    if ($name) {
-        foreach ($form in $false, $true) {
-            if (($now -join "`n") -ceq ((Get-TelimaticSshLines $name $form (Get-TelimaticSshConfigLeftOut $Path)) -join "`n")) { return $now }
-        }
-    }
+    if (Get-TelimaticSshConfigUser $Path) { return @(Get-TelimaticSshHeldLines $Path) }
     return $TelimaticSshStrictLines
+}
+
+# Lines of an older script that hold a username. A run leaves them as they are until its sign-in has worked
+# (Install-TelimaticSignedInConfig then writes today's lines): a sign-in that fails takes nothing away.
+function Test-TelimaticSshConfigOlder([string]$Path) {
+    $name = Get-TelimaticSshConfigUser $Path
+    if (-not $name) { return $false }
+    $now = @(Get-TelimaticSshHeldLines $Path) -join "`n"
+    foreach ($form in $false, $true) {
+        if ($now -ceq ((Get-TelimaticSshLines $name $form (Get-TelimaticSshConfigLeftOut $Path)) -join "`n")) { return $false }
+    }
+    return $true
 }
 
 # "Done" means that our file has the lines and that the config STARTS with the block: further down it
@@ -799,9 +804,14 @@ function Write-TelimaticSshOurs([string]$Path, $Lines) {
     Move-Item -LiteralPath $new -Destination $ours -Force
 }
 
-# Returns 'done' or 'written'.
+# Returns 'done', 'written' or 'kept'.
 function Install-TelimaticSshConfig([string]$Path, [string]$Username = '', [bool]$Plain = $false, [string]$LeftOut = '') {
     Assert-TelimaticNoStaleCopy $Path
+    if (-not $Username -and (Test-TelimaticSshConfigOlder $Path)) {
+        [void](Get-TelimaticSshConfigOthers $Path)     # it stops on a broken block, before the browser
+        Write-Host 'SSH config: the lines of an earlier run stay as they are. A sign-in that works replaces them.'
+        return 'kept'
+    }
     if (Test-TelimaticSshConfigDone $Path $Username $Plain $LeftOut) {
         if (-not $Username) { Write-Host "SSH config: $Path already reads our settings ($(Get-TelimaticSshOursPath $Path)) at the top, nothing to do." }
         return 'done'
@@ -1010,8 +1020,23 @@ function Get-Above($Process) {
     if ($up -and $up.CreationDate -le $Process.CreationDate) { return $up }
 }
 
-# Is a person at a terminal waiting for this ssh? Not when ssh's errors go to a file or a program (VS Code and
-# other programs with windows), in a session on another computer, when the ssh command says BatchMode, or
+# What ssh reads of its command line: its options, and not the command for the server (`ssh web1 ls -G`).
+function Get-SshOptions([string]$Line) {
+    $words = @([regex]::Matches($Line, '(?:"[^"]*"|[^\s"])+') | ForEach-Object { $_.Value })
+    $named = $false
+    return (@(for ($i = 1; $i -lt $words.Count; $i++) {
+        if ($words[$i] -notmatch '^-') {
+            if ($named) { break }     # the server's name was before: this is the command for it
+            $named = $true
+        } else {
+            $words[$i]
+            if ($words[$i] -cmatch '^-[1246AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSWw]$') { $i++; $words[$i] }     # its value
+        }
+    }) -join ' ')
+}
+
+# Is a person at a terminal waiting for this ssh? Not when ssh's errors go to a file or a program (a program with
+# windows; but VS Code Remote-SSH gives ssh a hidden terminal and waits, so it counts), in a session on another computer, when the ssh command says BatchMode, or
 # -G or -O (it logs in nowhere), when the Task Scheduler started this terminal, or when nobody used the
 # keyboard or the mouse in the minute before ssh started (a loop that runs at night).
 function Test-Person {
@@ -1019,7 +1044,8 @@ function Test-Person {
     $ssh = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
     for ($n = 0; $n -lt 3 -and $ssh -and $ssh.Name -ne 'ssh.exe'; $n++) { $ssh = Get-Above $ssh }
     if (-not $ssh -or $ssh.Name -ne 'ssh.exe' -or $ssh.SessionId -eq 0) { return $false }
-    if ($ssh.CommandLine -cmatch ' -[46AaCfgKkMNnqsTtVvXxYy]*(G|O ?[a-z]+)( |$)' -or $ssh.CommandLine -match 'BatchMode[ =]+y') { return $false }
+    $options = " $(Get-SshOptions $ssh.CommandLine)"
+    if ($options -cmatch ' -[1246AaCfgKkMNnqsTtVvXxYy]*[GO]' -or $options -match 'BatchMode[ =]+y') { return $false }
     Add-Type -Namespace TelimaticLogin -Name Native -MemberDefinition @"
 [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint Size; public uint Time; }
 [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput i);
@@ -1133,16 +1159,21 @@ function Get-TelimaticLoginCmdPath { return (Join-Path (Get-TelimaticStepHome) '
 
 function Get-TelimaticLoginAutoPath { return (Join-Path (Get-TelimaticStepHome) 'telimatic-login-auto.ps1') }
 
+# Our telimatic-login.cmd, or our telimatic-login-auto.ps1?
 function Test-TelimaticLoginCmdOurs([string]$Path) {
-    return ((Test-Path -LiteralPath $Path) -and [IO.File]::ReadAllText($Path).Contains($TelimaticLoginCmdMark))
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $text = [IO.File]::ReadAllText($Path)
+    return ($text.Contains($TelimaticLoginCmdMark) -or $text.Contains($TelimaticLoginAutoMark))
 }
 
 # Returns $false when there is one that is not ours.
 function Install-TelimaticLoginCmd([string]$Exe, [string]$Username) {
     $path = Get-TelimaticLoginCmdPath
-    if ((Test-Path -LiteralPath $path) -and -not (Test-TelimaticLoginCmdOurs $path)) {
-        Write-Host "NOTE: $path exists and is not ours, so it was not changed, and ssh gets no lines that need it."
-        return $false
+    foreach ($p in $path, (Get-TelimaticLoginAutoPath)) {
+        if ((Test-Path -LiteralPath $p) -and -not (Test-TelimaticLoginCmdOurs $p)) {
+            Write-Host "NOTE: $p exists and is not ours, so it was not changed, and ssh gets no lines that need it."
+            return $false
+        }
     }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
     [IO.File]::WriteAllText($path, (Get-TelimaticLoginCmdText $Exe $Username))
@@ -1155,9 +1186,9 @@ function Uninstall-TelimaticLoginCmd {
     $path = Get-TelimaticLoginCmdPath
     if (Test-TelimaticLoginCmdOurs $path) {
         Remove-Item -LiteralPath $path -Force
-        foreach ($p in (Get-TelimaticLoginAutoPath), (Join-Path $env:LOCALAPPDATA 'telimatic-login')) {
-            if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
-        }
+        if (Test-TelimaticLoginCmdOurs (Get-TelimaticLoginAutoPath)) { Remove-Item -LiteralPath (Get-TelimaticLoginAutoPath) -Force }
+        $state = Join-Path $env:LOCALAPPDATA 'telimatic-login'
+        if (Test-Path -LiteralPath $state) { Remove-Item -LiteralPath $state -Recurse -Force }
         Write-Host 'telimatic-login: removed.'
     }
 }
@@ -1250,7 +1281,7 @@ function Write-TelimaticLoginFailed([string]$Text) {
         Write-Host '  - Did the browser open? If not, open the address above by hand, on this same computer.'
         Write-Host '  - Is WARP on? Then run this again. If it fails again, post the lines above in #engineering on Slack.'
     }
-    Write-Host '  Your ssh works as it did before this sign-in: your own username and keys.'
+    Write-Host '  Your ssh works as it did before this sign-in.'
 }
 
 # The proof: one real login, with no question and strict host-key checking.
@@ -1357,8 +1388,8 @@ function Invoke-TelimaticLogin([string]$Exe, [string]$Username, [string]$ServerN
     }
     Write-Host "  Until       : $($cert.End)."
     if ($matchForm) {
-        Write-Host '  After that  : ssh in a terminal opens the browser for the next certificate by itself. For VS Code'
-        Write-Host "                Remote-SSH or another program with no terminal, run first: $next"
+        Write-Host '  After that  : ssh in a terminal opens the browser for the next certificate by itself, and so does VS Code'
+        Write-Host "                Remote-SSH. For another program with no terminal, run first: $next"
     } else { Write-Host "  Then run    : $next" }
     if ($cert.Before -gt 4) {
         Write-Host "  WARNING     : your key agent offers $($cert.Before) other keys before the certificate, and a server stops"
@@ -1409,7 +1440,8 @@ function Write-TelimaticPlan($Cert, [string]$Mode, [string]$Location, [string]$S
     if (Test-TelimaticHostCaPresent $knownHosts) { Write-Host "  4. SSH host CA   : already in $knownHosts, no change." }
     else { Write-Host "  4. SSH host CA   : add one @cert-authority line for *.telimatic.internal to $knownHosts." }
     $sshConfig = Get-TelimaticSshConfigPath
-    if (Test-TelimaticSshConfigDone $sshConfig) { Write-Host "                     $sshConfig already reads our settings ($(Get-TelimaticSshOursPath $sshConfig)) at the top, no change." }
+    if (Test-TelimaticSshConfigOlder $sshConfig) { Write-Host '                     The lines of an earlier run stay as they are. A sign-in that works replaces them.' }
+    elseif (Test-TelimaticSshConfigDone $sshConfig) { Write-Host "                     $sshConfig already reads our settings ($(Get-TelimaticSshOursPath $sshConfig)) at the top, no change." }
     else {
         Write-Host "                     Write $(Get-TelimaticSshOursPath $sshConfig), for our servers only:"
         foreach ($l in $TelimaticSshStrictLines) { Write-Host "                       | $l" }
@@ -1516,7 +1548,7 @@ function Invoke-TelimaticSetup {
         $files = Get-TelimaticStepFiles ((& $stepExe path) | Select-Object -First 1)
         $config = Set-TelimaticStepConfig $files
         [void](Install-TelimaticHostCa (Get-TelimaticKnownHostsPath))
-        # The username in the lines of an older script, which the next line takes out.
+        # The username of an earlier run.
         if (-not $User) { $User = Get-TelimaticSshConfigUser (Get-TelimaticSshConfigPath) }
         [void](Install-TelimaticSshConfig (Get-TelimaticSshConfigPath))
         if (-not $skipLogin) {

@@ -48,7 +48,7 @@ public class RigTerminal : IDisposable {
   public void Type(string s) { byte[] b = Encoding.UTF8.GetBytes(s); writer.Write(b, 0, b.Length); writer.Flush(); }
   public bool WaitExit(int ms) { return WaitForSingleObject(pi.hProcess, (uint)ms) == 0; }
   public int ExitCode { get { uint c; GetExitCodeProcess(pi.hProcess, out c); return (int)c; } }
-  public void Dispose() { ClosePseudoConsole(hpc); pump.Join(5000); writer.Dispose(); reader.Dispose(); }
+  public void Dispose() { ClosePseudoConsole(hpc); pump.Join(120000); writer.Dispose(); reader.Dispose(); }
 }
 
 public static class RigInput {

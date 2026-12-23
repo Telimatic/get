@@ -164,7 +164,8 @@ HOST_CA_MARK="# added by telimatic-setup: the Telimatic SSH host CA (get.telimat
 # up to the next "Host" or "Match". Your own first lines, when they have no "Host" above them, would
 # then hold for our servers only. An older run wrote the lines there, with a closing "Host *" against
 # that. ssh keeps the "Host" and "Match" of an included file inside that file, so your other hosts
-# do not change and no "Host *" is needed. This run replaces the older block.
+# do not change and no "Host *" is needed. A run replaces the older block (one
+# that holds your username: only after a sign-in that worked).
 #
 # Our file has the strict host-key lines. The other lines go in only after a sign-in that worked:
 #   * "Host *.*.oci *.*.aws": the short name of a server works (`ssh web1.east.oci` for
@@ -824,17 +825,30 @@ ssh_ours_is_ours() {
     [ -f "${SSH_OURS}" ] && [ "$(head -n 1 "${SSH_OURS}")" = "${SSH_OURS_MARK}" ]
 }
 
-ssh_config_done() {
-    # The username that an earlier run wrote stays, unless this run knows a newer one. Lines with no
-    # such Match line (an older form) become the strict ones: the next sign-in adds the rest.
-    if [ -z "${SSH_CONFIG_USER_KNOWN:-}" ]; then
-        if ssh_config_our_lines | grep -F -- "${SSH_CONFIG_MATCH} " >/dev/null; then
-            ssh_config_lines "$(ssh_config_user_line)" "$(ssh_config_our_lines | sed -n 's/^Match host [^ ]* user \([^ ]*\) exec .*/\1/p')" \
-                "$(ssh_config_our_lines | awk -v h="${SSH_CONFIG_SHORT}" 'index($0, h) == 1 { print substr($0, length(h) + 1); exit }')"
-        else
-            ssh_config_lines
-        fi
+# Sets SSH_CONFIG_LINES to today's lines. The username that an earlier run wrote stays, unless this run
+# knows a newer one.
+ssh_config_today() {
+    [ -z "${SSH_CONFIG_USER_KNOWN:-}" ] || return 0
+    local user=""
+    user="$(ssh_config_user_line)"
+    if [ -n "${user}" ]; then
+        ssh_config_lines "${user}" "$(ssh_config_our_lines | sed -n 's/^Match host [^ ]* user \([^ ]*\) exec .*/\1/p')" \
+            "$(ssh_config_our_lines | awk -v h="${SSH_CONFIG_SHORT}" 'index($0, h) == 1 { print substr($0, length(h) + 1); exit }')"
+    else
+        ssh_config_lines
     fi
+}
+
+# Lines of an older script that hold a username. A run leaves them as they are until its sign-in has worked
+# (ssh_config_signed_in then writes today's lines): a sign-in that fails takes nothing away.
+ssh_config_older() {
+    [ -z "${SSH_CONFIG_USER_KNOWN:-}" ] && [ -n "$(ssh_config_user_line)" ] || return 1
+    ssh_config_today
+    [ "$(ssh_config_our_lines)" != "${SSH_CONFIG_LINES}" ]
+}
+
+ssh_config_done() {
+    ssh_config_today
     ssh_config_on_top && ssh_ours_is_ours && [ "$(cat "${SSH_OURS}")" = "${SSH_CONFIG_LINES}" ]
 }
 
@@ -1016,13 +1030,16 @@ ssh_config_install() {
     if [ ! -d "${HOME}/.ssh" ]; then
         mkdir -m 0700 "${HOME}/.ssh"
     fi
-    SSH_CONFIG_USER_OLD="$(ssh_config_user_line)"     # for the sign-in, when this run takes an older block out
     new="$(mktemp "${TMPDIR_SELF:?}/ssh_config.XXXXXX")" || die "mktemp made no file in ${TMPDIR_SELF}."
     [ -f "${new}" ] || die "mktemp made no file in ${TMPDIR_SELF}."
     if [ -e "${SSH_CONFIG}" ] && [ ! -w "${SSH_CONFIG}" ]; then
         by_hand=1
     else
         ssh_config_rewrite "${new}" top      # before our file: it stops on a broken block
+    fi
+    if ssh_config_older; then
+        say "SSH config: the lines of an earlier run stay as they are. A sign-in that works replaces them."
+        return 0
     fi
     ssh_ours_write
     if ! ssh_config_on_top; then
@@ -1340,7 +1357,9 @@ started_of() { if [ -r "/proc/$1/stat" ]; then awk '{ print $22 }' "/proc/$1/sta
 
 # Is a person at a terminal waiting for this ssh? Not when ssh's errors go to a file or a program
 # (ansible, cron, a GUI program, VS Code), in a session on another computer (no browser there), or
-# when the ssh command says BatchMode, or -G or -O (it logs in nowhere).
+# when the ssh command says BatchMode, or -G or -O (it logs in nowhere). The command for the server counts
+# too (`ssh web1 ls -G` opens no browser): ps on a Mac prints the words with no quotes, so where the
+# options end is not sure, and a wrong guess would open a browser where nobody waits.
 person() {
     [ "${TELIMATIC_LOGIN_AUTO:-}" != no ] && [ "${GIT_TERMINAL_PROMPT:-1}" != 0 ] || return 1
     [ -t 2 ] && [ -z "${SSH_CONNECTION:-}" ] || return 1
@@ -1524,7 +1543,7 @@ login_failed() {
         say "  - Did the browser open? If not, open the address above by hand, on this same computer."
         say "  - Is WARP on? Then run this again. If it fails again, post the lines above in #engineering on Slack."
     fi
-    say "  Your ssh works as it did before this sign-in: your own username, keys and key agent."
+    say "  Your ssh works as it did before this sign-in."
     LOGIN_FAILED=1
 }
 
@@ -1557,7 +1576,6 @@ login() {
     # and names it, and a second one follows. The server of today signs for the right name at once.)
     ssh_config_file
     if [ -z "${LOGIN_USER}" ]; then LOGIN_USER="$(ssh_config_user_line)"; fi
-    if [ -z "${LOGIN_USER}" ]; then LOGIN_USER="${SSH_CONFIG_USER_OLD:-}"; fi
     say "Sign-in: a browser opens. Choose your Google account that ends in @telimatic.com."
     say "  No password for our servers exists, and you do not need to know your username there."
     local rc=0 told=""
@@ -1711,7 +1729,9 @@ plan() {
         say "                     (key $(host_ca_fingerprint))."
     fi
     ssh_config_file
-    if ssh_config_done; then
+    if ssh_config_older; then
+        say "                     The lines of an earlier run stay as they are. A sign-in that works replaces them."
+    elif ssh_config_done; then
         say "                     ${SSH_CONFIG} already reads our settings (${SSH_OURS}) at the top, no change."
     else
         say "                     Write ${SSH_OURS}, for our servers only:"

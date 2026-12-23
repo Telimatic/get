@@ -226,19 +226,22 @@ try {
     Check ([IO.File]::ReadAllText($so).Contains("Host *.*.oci *.*.aws !db1.x.oci`n") -and (Install-TelimaticSshConfig $sc) -eq 'done') 'a short name of the person is left out, and a later run keeps that'
     [void](Install-TelimaticSshConfig $sc 'jsmith' $true)
     Check ([IO.File]::ReadAllText($so) -ceq $plain -and (Install-TelimaticSshConfig $sc) -eq 'done') 'the plain form has no Match line, and a later run keeps it'
-    # Lines of an older script become the strict ones: the next sign-in adds today's. First the lines in the
-    # config itself, then the form of 2026-12-21 in our file (its exec line opens no browser).
+    # Lines of an older script that hold a username stay as they are until a sign-in has worked. First the lines
+    # in the config itself, then the form of 2026-12-21 in our file (its exec line opens no browser).
     Remove-Item -LiteralPath $so -Force
     [IO.File]::WriteAllText($sc, $begin + $plain.Replace($oursText, $strictLines) + "Host *`n" + $end + "Host a`n    User al`n")
-    $was = Get-TelimaticSshConfigUser $sc
-    [void](Install-TelimaticSshConfig $sc)
-    Check ($was -ceq 'jsmith' -and [IO.File]::ReadAllText($sc) -ceq ($block + "Host a`n    User al`n") -and [IO.File]::ReadAllText($so) -ceq $oursText) "an older block with a username becomes the strict lines ($was)"
+    $before = [IO.File]::ReadAllText($sc)
+    $said = Install-TelimaticSshConfig $sc
+    Check ($said -eq 'kept' -and [IO.File]::ReadAllText($sc) -ceq $before -and -not (Test-Path -LiteralPath $so) -and (Get-TelimaticSshConfigUser $sc) -ceq 'jsmith') "an older block with a username stays as it is ($said)"
+    [void](Install-TelimaticSshConfig $sc 'jsmith')
+    Check ([IO.File]::ReadAllText($sc) -ceq ($block + "Host a`n    User al`n") -and [IO.File]::ReadAllText($so) -ceq $withUser) "after a sign-in, today's lines are in our file"
     $oldHeld = 'exec "cd /d %%LOCALAPPDATA%%\Programs\step 2>nul && .\telimatic-login.cmd --check >nul 2>nul"'
     $oldOurs = $oursText + "${short}Match !canonical host *.telimatic.internal $oldHeld`n    User jsmith`nMatch !canonical host *.telimatic.internal user jsmith $oldHeld`n    IdentitiesOnly no`n"
     [IO.File]::WriteAllText($so, $oldOurs)
-    $was = Get-TelimaticSshConfigUser $sc
-    [void](Install-TelimaticSshConfig $sc)
-    Check ($was -ceq 'jsmith' -and [IO.File]::ReadAllText($so) -ceq $oursText) "so do the lines of 2026-12-21 ($was)"
+    $said = Install-TelimaticSshConfig $sc
+    Check ($said -eq 'kept' -and [IO.File]::ReadAllText($so) -ceq $oldOurs -and (Get-TelimaticSshConfigUser $sc) -ceq 'jsmith') "so do the lines of 2026-12-21 ($said)"
+    [void](Install-TelimaticSshConfig $sc 'jsmith')
+    Check ([IO.File]::ReadAllText($so) -ceq $withUser) "and today's after a sign-in"
     Uninstall-TelimaticSshConfig $sc
     Check ([IO.File]::ReadAllText($sc) -ceq "Host a`n    User al`n" -and -not (Test-Path -LiteralPath $so)) 'the uninstall takes the username out with our file'
 
@@ -251,6 +254,15 @@ try {
         $autoErrs = $null
         [void][System.Management.Automation.Language.Parser]::ParseInput((Get-TelimaticLoginAutoText $p 'jsmith'), [ref]$null, [ref]$autoErrs)
         Check (@($autoErrs).Count -eq 0) "telimatic-login-auto.ps1 parses, for $p ($(@($autoErrs).Count) errors)`n$($autoErrs -join "`n")"
+    }
+    # The options of an ssh command line, as the .ps1 reads them: not the command for the server.
+    $optionsText = [regex]::Match($TelimaticLoginAuto, '(?s)function Get-SshOptions.*?\n\}\r?\n').Value
+    . ([scriptblock]::Create($optionsText))
+    foreach ($c in @('ssh web1 ls -G -o BatchMode=yes', ''), @('ssh -G web1', '-G'), @('"C:\a b\ssh.exe" -vG -l al web1 -4 ls -O x', '-vG -l al -4'),
+                   @('ssh -o "BatchMode yes" -F "C:\a b\c" web1 id', '-o "BatchMode yes" -F "C:\a b\c"'), @('ssh -oBatchMode=yes -p22 al@web1', '-oBatchMode=yes -p22'), @('ssh web1 -O check', '-O check'),
+                   @('ssh -o "ProxyCommand=a b" -o BatchMode=yes web1 x', '-o "ProxyCommand=a b" -o BatchMode=yes')) {
+        $got = Get-SshOptions $c[0]
+        Check ($got -ceq $c[1]) "the options of <$($c[0])>: <$got>"
     }
     # The sign-in with a fake step that answers as the CA's template does, and the REAL ssh, ssh-keygen,
     # ssh-add and ssh-agent. On Windows the agent is the machine's one service, so only CI runs this there.
@@ -390,6 +402,12 @@ $ca = $k; if ($env:FAKE_CA_KEY) { $ca = $env:FAKE_CA_KEY }
             Check (@(Get-RigLogins).Count -eq $n + 1) 'the second run signs in once'
             Uninstall-TelimaticLoginCmd
             Check (-not (Test-Path (Get-TelimaticLoginCmdPath)) -and -not (Test-Path (Get-TelimaticLoginAutoPath))) 'the uninstall removes telimatic-login.cmd and its .ps1'
+
+            Start-LoginCase 'login-auto-not-ours'
+            New-Item -ItemType Directory -Force -Path (Get-TelimaticStepHome) | Out-Null
+            [IO.File]::WriteAllText((Get-TelimaticLoginAutoPath), 'Write-Host mine')
+            $r = Invoke-RigLogin
+            Check ($r.Ok -eq $true -and $r.Text -match 'telimatic-login-auto\.ps1 exists and is not ours' -and [IO.File]::ReadAllText((Get-TelimaticLoginAutoPath)) -ceq 'Write-Host mine' -and -not (Test-Path (Get-TelimaticLoginCmdPath)) -and $r.Text -match 'ssh jsmith@') "a telimatic-login-auto.ps1 of somebody else stays, and the username goes before the @`n$($r.Text)"
 
             Start-LoginCase 'login-server-of-before'
             $env:FAKE_CA_OLD = '1'
